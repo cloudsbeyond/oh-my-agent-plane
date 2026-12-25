@@ -1,23 +1,13 @@
 # Security Policy
 
-EgressMonitor is a local status bar utility. It does not require API keys and does not send telemetry to this project.
+`oh-my-agent-plane` is a local macOS status bar control plane. It does not require separate API keys and sends no telemetry.
 
 ## Reporting
 
-Please report security issues privately through the repository owner's preferred contact channel. Do not disclose exploitable issues publicly before maintainers have had a chance to review them.
+Please report security issues privately through the repository owner's preferred contact channel before public disclosure.
 
 ## Data Handling
 
-The app performs network requests to the configured public IP providers and ChatGPT trace endpoint. Results are written locally under:
-
-```text
-~/Library/Logs/openai-egress-monitor
-```
-
-Config is stored under:
-
-```text
-~/Library/Application Support/openai-egress-monitor
-```
-
-Review configured probe URLs before use if you change defaults.
+- Egress probes query only the configured public IP providers, ChatGPT trace/API edge endpoints, and Gemini/Google edge endpoints.
+- Quota collectors **never read or write any local credential, OAuth token, cookie, or Keychain files** (`auth.json`, `credentials/*.json`, etc.). Instead, they invoke the official local CLI / RPC interfaces directly (`kimi web --no-open --port 0` loopback `/api/v1/oauth/usage`, `codex app-server` stdio JSON-RPC `account/rateLimits/read`, and `agy usage` + non-secret telemetry ledgers).
+- Logs under `~/Library/Logs/oh-my-agent-plane` record only sanitized country codes, edge colos, quota percentages, and forecast summaries—never tokens, secrets, emails, or account IDs.

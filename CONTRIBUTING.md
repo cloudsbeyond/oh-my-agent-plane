@@ -1,22 +1,22 @@
 # Contributing
 
-Thanks for considering a contribution.
+Thanks for considering a contribution to `oh-my-agent-plane`.
 
 ## Development
 
 Requirements:
 
 - macOS 14 or newer
-- Swift toolchain / Xcode Command Line Tools
+- Swift 6 toolchain / Xcode Command Line Tools
 
-Run checks:
+Run checks and release build:
 
 ```sh
-swift run OpenAIEgressCoreCheck
-swift build -c release --product OpenAIEgressStatus
+swift run AgentPlaneCoreCheck
+swift build -c release --product OhMyAgentPlane
 ```
 
-Install a local build:
+Install locally:
 
 ```sh
 ./install.sh
@@ -30,11 +30,11 @@ Uninstall:
 
 ## Pull Requests
 
-- Keep the app local-first. Do not add telemetry.
+- Keep the app local-first and keyless. Never log tokens, cookies, emails, or account identifiers.
 - Do not commit local logs, `.build/`, `.DS_Store`, or generated `.app` bundles.
-- Keep provider adapters small and deterministic.
-- Add or update `OpenAIEgressCoreCheck` coverage for parser and policy changes.
+- Keep quota parsers, work-schedule math, and probe adapters deterministic in `AgentPlaneCore`.
+- Add or update `AgentPlaneCoreCheck` coverage for parser, forecast, and alert policy changes.
 
 ## Trademark Note
 
-OpenAI and ChatGPT are trademarks of their respective owners. This project is not affiliated with, endorsed by, or sponsored by OpenAI.
+Kimi, Moonshot, OpenAI, ChatGPT, Codex, Google, Gemini, and Antigravity are trademarks of their respective owners. This project is independent and not affiliated with or endorsed by them.

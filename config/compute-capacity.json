@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "unitName": "CU",
+  "unitDefinition": "1 CU = 10M Weighted Tokens (1.0*uncached_input + 0.1*cache_read + 4.0*output)",
+  "calibratedAt": "2026-12-25T00:00:00Z",
+  "agents": {
+    "kimi": {
+      "tier": "Kimi Code",
+      "burst5hCU": 0.7,
+      "weeklyPoolCU": 2.2,
+      "monthlyCapCU": 8.5,
+      "basis": "offline weighted-token regression against Kimi Code subscription windows",
+      "confidence": "calibrated"
+    },
+    "chatgpt": {
+      "tier": "Pro Lite",
+      "burst5hCU": null,
+      "weeklyPoolCU": 4.1,
+      "monthlyCapCU": null,
+      "basis": "offline per-turn delta regression against Codex weekly rate-limit cycles",
+      "confidence": "calibrated"
+    },
+    "gemini": {
+      "tier": "Ultra 5x",
+      "burst5hCU": 1.5,
+      "weeklyPoolCU": 6.7,
+      "monthlyCapCU": null,
+      "basis": "offline weighted-token regression against Antigravity quota cycles",
+      "confidence": "calibrated"
+    }
+  },
+  "tierFallbacks": {
+    "chatgpt:plus": {
+      "burst5hCU": 1.2,
+      "weeklyPoolCU": 1.6,
+      "monthlyCapCU": null
+    },
+    "chatgpt:pro lite": {
+      "burst5hCU": null,
+      "weeklyPoolCU": 4.1,
+      "monthlyCapCU": null
+    },
+    "chatgpt:pro": {
+      "burst5hCU": 6.0,
+      "weeklyPoolCU": 9.0,
+      "monthlyCapCU": null
+    },
+    "gemini:ai pro": {
+      "burst5hCU": 0.8,
+      "weeklyPoolCU": 2.0,
+      "monthlyCapCU": null
+    },
+    "gemini:ultra 5x": {
+      "burst5hCU": 1.5,
+      "weeklyPoolCU": 6.7,
+      "monthlyCapCU": null
+    },
+    "kimi:kimi code": {
+      "burst5hCU": 0.7,
+      "weeklyPoolCU": 2.2,
+      "monthlyCapCU": 8.5
+    }
+  }
+}

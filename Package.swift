@@ -2,23 +2,27 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenAIEgressStatus",
+    name: "OhMyAgentPlane",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "OpenAIEgressCore", targets: ["OpenAIEgressCore"]),
-        .executable(name: "OpenAIEgressStatus", targets: ["OpenAIEgressStatus"]),
-        .executable(name: "OpenAIEgressCoreCheck", targets: ["OpenAIEgressCoreCheck"]),
+        .library(name: "AgentPlaneCore", targets: ["AgentPlaneCore"]),
+        .executable(name: "OhMyAgentPlane", targets: ["OhMyAgentPlane"]),
+        .executable(name: "AgentPlaneCoreCheck", targets: ["AgentPlaneCoreCheck"]),
     ],
     targets: [
-        .target(name: "OpenAIEgressCore"),
-        .executableTarget(
-            name: "OpenAIEgressStatus",
-            dependencies: ["OpenAIEgressCore"]
+        .target(
+            name: "AgentPlaneCore",
+            path: "Sources/AgentPlaneCore"
         ),
         .executableTarget(
-            name: "OpenAIEgressCoreCheck",
-            dependencies: ["OpenAIEgressCore"],
-            path: "Checks/OpenAIEgressCoreCheck"
+            name: "OhMyAgentPlane",
+            dependencies: ["AgentPlaneCore"],
+            path: "Sources/OhMyAgentPlane"
+        ),
+        .executableTarget(
+            name: "AgentPlaneCoreCheck",
+            dependencies: ["AgentPlaneCore"],
+            path: "Checks/AgentPlaneCoreCheck"
         ),
     ]
 )

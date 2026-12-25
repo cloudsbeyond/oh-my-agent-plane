@@ -10,6 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Core checks
-        run: swift run OpenAIEgressCoreCheck
+        run: swift run AgentPlaneCoreCheck
       - name: Release build
-        run: swift build -c release --product OpenAIEgressStatus
+        run: swift build -c release --product OhMyAgentPlane
