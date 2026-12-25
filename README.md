@@ -2,6 +2,45 @@
 
 `oh-my-agent-plane` is a local-first, keyless macOS status bar control plane for coordinating multi-agent subscriptions (**Kimi**, **ChatGPT / Codex**, and **Gemini / Antigravity**) alongside multi-edge egress and regional eligibility monitoring.
 
+<p align="center">
+  <img src="Resources/Preview.png" width="460" alt="oh-my-agent-plane live preview" />
+</p>
+
+## Live Showcase & Calibrated Compute (`CU`) Reference
+
+Real multi-subscription snapshot calibrated offline (`1 CU = 10M Weighted Tokens = 1.0×uncached_input + 0.1×cache_read + 4.0×output`, sensitive IPs masked as `***.***.***.**`):
+
+| Agent | Subscription Tier | Supply Topology | `5h` Burst Valve | `7d` Weekly Reservoir | Monthly Deliverable Ceiling | Fleet Share |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **Gemini** | `Ultra 5x` | `5h阀 + 7d池 · 月订` | `1.5 CU` | `6.7 CU` | `~29.7 CU` | `~53%` |
+| **ChatGPT** | `Pro Lite` | `7d单池 · 月订` | — | `4.1 CU` | `~18.2 CU` | `~32%` |
+| **Kimi** | `Kimi Code` | `5h阀 + 7d池 · 月订` | `0.7 CU` | `2.2 CU` | `8.5 CU` | `~15%` |
+
+Sample local status log (`~/Library/Logs/oh-my-agent-plane/latest.txt`, IPs masked):
+
+```text
+oh-my-agent-plane status
+time: 2026-12-25 12:42:21 +0800
+menu_glyph: core=circleHealthy kimi=abundant(97%) gemini=throttled(41%) chatgpt=exhausted(0%)
+portfolio_compute: instant_burst=1.30CU monthly_deliverable=49.2/56.3CU daily_workday_budget=2.26CU
+dispatch_recommendation: 主力 Kimi（即刻0.7CU / 月余5.7CU），辅配 Gemini（即刻0.6CU）；ChatGPT 周池断供(月余15.6CU待重置回血)，Gemini(突发阀控速)
+quota_kimi: regime=供需均衡 topology=5h阀+7d池·月订 billing=12/15→01/15 monthly_deliverable=5.7/8.5CU(67%) monthly_consumed=0.0CU(0%) gates=[5h=97%(0.7CU),周=100%(2.2CU)]
+quota_chatgpt: regime=断供冷却 topology=7d单池·月订 billing=12/23→01/23 monthly_deliverable=15.6/18.2CU(86%) monthly_consumed=2.5CU(14%) gates=[周=0%(0.0CU)]
+quota_gemini: regime=突发阀控速 topology=5h阀+7d池·月订 billing=12/24→01/24 monthly_deliverable=27.9/29.7CU(94%) monthly_consumed=1.7CU(6%) gates=[5h=41%(0.6CU),周=84%(5.6CU)]
+public_ip: ***.***.***.**
+public_country: JP
+public_city: Tokyo
+public_provider: ipinfo-json
+chatgpt_trace_ip: ***.***.***.**
+chatgpt_trace_country: JP
+chatgpt_trace_colo: NRT
+chatgpt_api_colo: NRT
+gemini_edge_ip: ***.***.***.**
+gemini_edge_country: JP
+gemini_edge_server: ESF
+gemini_eligibility: 可用
+```
+
 ## Panel Layout (1/3 + 1/3 + ≤1/3)
 
 1. **Multi-Agent Supply Gates & Monthly Billing Cycles (1/3)**

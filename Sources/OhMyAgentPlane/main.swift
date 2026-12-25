@@ -504,7 +504,134 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@MainActor
+private func renderSanitizedPreviewAndExit(outputPath: String) {
+    let config = AgentPlaneRuntimeConfig.load()
+    let store = AgentPlaneStore(config: config)
+
+    Task { @MainActor in
+        let priorHistory = store.loadBurnHistory()
+        let priorCycles = store.loadMonthlyCycleLedger()
+        var state = await AgentPlaneCollector.collectAll(config: config)
+        let (enriched, _, _) = QuotaHistoryTracker.enrichAndRecord(
+            snapshots: state.quotas,
+            priorPoints: priorHistory,
+            priorCycles: priorCycles,
+            now: state.timestamp
+        )
+        state.quotas = enriched
+        state.dispatchPlan = ForecastEngine.evaluate(
+            snapshots: enriched,
+            schedule: config.workSchedule,
+            policy: config.forecastPolicy,
+            billingConfig: config.billingConfig,
+            computeProfile: config.computeProfile,
+            now: state.timestamp
+        )
+        state.glyphSpec = MenuBarGlyphBuilder.build(
+            publicCountry: state.publicInfo?.country,
+            chatGPTCountry: state.chatGPTTrace?.country,
+            geminiEdge: state.geminiEdge,
+            expectedCountries: config.expectedCountries,
+            plan: state.dispatchPlan
+        )
+
+        // Explicitly mask public IPs in public README preview screenshots
+        let maskedIP = "***.***.***.**"
+        if let pub = state.publicInfo {
+            state.publicInfo = IPInfo(
+                ip: maskedIP,
+                city: pub.city,
+                region: pub.region,
+                country: pub.country,
+                loc: pub.loc,
+                org: pub.org,
+                timezone: pub.timezone
+            )
+        }
+        if let tr = state.chatGPTTrace {
+            var vals = tr.values
+            vals["ip"] = maskedIP
+            state.chatGPTTrace = ChatGPTTrace(values: vals)
+        }
+        if let gem = state.geminiEdge {
+            state.geminiEdge = GeminiEdgeTrace(
+                ip: maskedIP,
+                country: gem.country,
+                locale: gem.locale,
+                edgeServer: gem.edgeServer,
+                webHTTPStatus: gem.webHTTPStatus,
+                eligibility: gem.eligibility
+            )
+        }
+
+        let vm = PlaneViewModel(expectedCountries: config.expectedCountries, launchAtLogin: true)
+        vm.state = state
+        let glyphImg = MenuBarGlyphRenderer.render(state.glyphSpec)
+
+        let showcase = VStack(spacing: 8) {
+            // Mock macOS top menu bar strip highlighting the single geometric icon
+            HStack(spacing: 14) {
+                Text("oh-my-agent-plane")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 6) {
+                    Text("macOS Menu Bar (Single Glyph)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                    Image(nsImage: glyphImg)
+                        .interpolation(.high)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08)))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .frame(width: 420)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .windowBackgroundColor))
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            )
+
+            PlanePopoverView(model: vm)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+                )
+        }
+        .padding(20)
+        .background(Color(red: 0.94, green: 0.96, blue: 0.99))
+        .environment(\.colorScheme, .light)
+
+        let renderer = ImageRenderer(content: showcase)
+        renderer.scale = 2.0
+        if let cgImage = renderer.cgImage {
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+                print("Rendered preview PNG to \(outputPath)")
+            }
+        }
+        NSApp.terminate(nil)
+    }
+}
+
+let args = CommandLine.arguments
+if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
+    let outPath = args[idx + 1]
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+        renderSanitizedPreviewAndExit(outputPath: outPath)
+    }
+    app.run()
+} else {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

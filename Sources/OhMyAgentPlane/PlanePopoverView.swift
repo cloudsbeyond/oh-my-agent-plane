@@ -854,24 +854,24 @@ private struct FooterBarView: View {
                 Spacer()
 
                 Button("刷新") { model.onRefresh?() }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
                     .disabled(model.isRefreshing)
 
                 Button("Trace") { model.onOpenTrace?() }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .font(.system(size: 11))
 
                 Button("日志") { model.onOpenLogs?() }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .font(.system(size: 11))
 
                 Button(model.launchAtLogin ? "自启 ✓" : "自启") { model.onToggleLaunchAtLogin?() }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .font(.system(size: 11))
 
                 Button("退出") { model.onQuit?() }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
