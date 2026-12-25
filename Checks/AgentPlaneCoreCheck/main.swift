@@ -245,6 +245,86 @@ let unexpectedGlyph = MenuBarGlyphBuilder.build(
 )
 expect(unexpectedGlyph.coreShape == .triangleAlert, "Unexpected country produces triangle alert core")
 
+// 7. 7-Agent Rolling-Only Token Aggregation, DSH Parser & Permanent Daily Historical Ledger
+expect(TokenBucket.formatCompact(0) == "0", "Zero token formatting")
+expect(TokenBucket.formatCompact(96_240) == "96.2K", "Sub-100K token formatting")
+expect(TokenBucket.formatCompact(554_100) == "554K", "100K+ token formatting")
+expect(TokenBucket.formatCompact(224_910_000) == "225M", "100M+ token formatting")
+expect(TokenBucket.formatCompact(3_081_000_000) == "3.08B", "Billion token formatting")
+expect(TokenBucket.formatCompact(16_910_000_000) == "16.9B", "10B+ token formatting")
+
+expect(TokenPeriodKind.allCases == [.today, .yesterday, .rolling7d, .rolling30d, .allTime], "Calendar week/month removed; rolling + allTime retained")
+expect(TokenClientKind.allCases.count == 7, "Covers all 7 local agent clients (antigravity, codex, dsh, kimi-code, trae, trae-cn, doubaowork)")
+
+let sampleGemArchive = """
+{
+  "dailyMapBySource": {
+    "all": {
+      "2026-12-20": { "input": 2000000, "cache": 10000000, "output": 500000 },
+      "2026-12-24": { "input": 6000000, "cache": 90000000, "output": 1000000 },
+      "2026-12-25": { "input": 15000000, "cache": 200000000, "output": 1000000 }
+    }
+  }
+}
+""".data(using: .utf8)!
+let parsedGemTokens = LocalTokenUsageCollector.parseGeminiArchiveJSON(sampleGemArchive)
+expect(parsedGemTokens["2026-12-25"]?.totalTokens == 216_000_000, "Antigravity archive sums uncached + cached + output")
+
+let sampleCodexLines = """
+{"timestamp":"2026-12-22T03:10:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100500},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":80000,"output_tokens":500,"total_tokens":100500}}}}
+{"timestamp":"2026-12-22T03:10:01.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100500},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":80000,"output_tokens":500,"total_tokens":100500}}}}
+{"timestamp":"2026-11-28T04:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":501500},"last_token_usage":{"input_tokens":400000,"cached_input_tokens":300000,"output_tokens":1000,"total_tokens":401000}}}}
+{"timestamp":"2026-08-15T04:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1501500},"last_token_usage":{"input_tokens":1000000,"cached_input_tokens":800000,"output_tokens":2000,"total_tokens":1002000}}}}
+""".split(whereSeparator: \.isNewline)
+let parsedCodexTokens = LocalTokenUsageCollector.parseCodexJSONLLines(sampleCodexLines, timeZone: cst)
+expect(parsedCodexTokens["2026-12-22"]?.totalTokens == 100_500, "Codex duplicate heartbeat total_tokens is deduplicated")
+expect(parsedCodexTokens["2026-08-15"]?.totalTokens == 1_002_000, "Historical August Codex tokens preserved without 36d cutoff")
+
+let sampleDSHLines = """
+{"type":"assistant/message","seq":16,"time":1797400000000,"data":{"turn":1,"step":1,"message":{"id":"msg-1"},"usage":{"inputTokens":3000,"cacheReadTokens":13000,"outputTokens":500,"totalTokens":16500}}}
+{"type":"assistant/message","seq":17,"time":1797400001000,"data":{"turn":1,"step":1,"message":{"id":"msg-1"},"usage":{"inputTokens":3000,"cacheReadTokens":13000,"outputTokens":500,"totalTokens":16500}}}
+""".split(whereSeparator: \.isNewline)
+let parsedDSHTokens = LocalTokenUsageCollector.parseDSHJSONLLines(sampleDSHLines, fallbackDate: fixedNow, timeZone: cst)
+expect(parsedDSHTokens.values.first?.totalTokens == 16_500, "DSH assistant/message parses uncached+cacheRead+output and deduplicates message.id")
+
+let sampleKimiLines = """
+{"type":"usage.record","usageScope":"turn","time":1798167600000,"usage":{"inputOther":20000,"inputCacheRead":30000,"inputCacheCreation":0,"output":500}}
+""".split(whereSeparator: \.isNewline)
+let parsedKimiTokens = LocalTokenUsageCollector.parseKimiWireLines(sampleKimiLines, fallbackDate: fixedNow, timeZone: cst)
+expect(!parsedKimiTokens.isEmpty, "Kimi wire usage.record parses numeric token buckets")
+
+// Verify Permanent Daily Ledger retains historical days even when later fresh scan rotates old logs away
+var persistentLedger = PersistentDailyTokenLedger()
+_ = persistentLedger.merge(fresh: [.trae: ["2026-07-14": TokenBucket(uncachedInputTokens: 500_000, cachedInputTokens: 4_000_000, outputTokens: 20_000)]])
+let afterRotationMerge = persistentLedger.merge(fresh: [.trae: [:]])
+expect(afterRotationMerge[.trae]?["2026-07-14"]?.totalTokens == 4_520_000, "Persistent daily ledger retains historical days after raw session rotation")
+
+let tokenReport = LocalTokenUsageCollector.buildReport(
+    dailyByClient: [
+        .antigravity: parsedGemTokens,
+        .codex: parsedCodexTokens,
+        .dsh: parsedDSHTokens,
+        .kimiCode: parsedKimiTokens,
+        .trae: afterRotationMerge[.trae] ?? [:],
+    ],
+    availability: [
+        .traeCN: .encryptedOrUnavailable("SQLCipher encrypted"),
+        .doubaoWork: .encryptedOrUnavailable("SQLCipher encrypted"),
+    ],
+    workdays: [1, 2, 3, 4, 5],
+    now: fixedNow,
+    timeZone: cst
+)
+expect(tokenReport.dailyTrend.count > 160, "Full historical daily trend spans back to July 2026 (>160 days) for scroll-back")
+expect(tokenReport.summary(for: .today)?.bucket(for: .antigravity).totalTokens == 216_000_000, "Today window matches 12/25")
+expect(tokenReport.summary(for: .yesterday)?.bucket(for: .antigravity).totalTokens == 97_000_000, "Yesterday window matches 12/24")
+expect(tokenReport.summary(for: .rolling7d)?.bucket(for: .antigravity).totalTokens == 325_500_000, "Rolling 7d includes Sunday 12/20")
+expect(tokenReport.summary(for: .rolling30d)?.bucket(for: .codex).totalTokens == 501_500, "Rolling 30d includes 11/28 and excludes August")
+expect(tokenReport.summary(for: .allTime)?.bucket(for: .codex).totalTokens == 1_503_500, "All-time retained total includes August history")
+expect(tokenReport.summary(for: .allTime)?.bucket(for: .trae).totalTokens == 4_520_000, "All-time retained total includes rotated July Trae history")
+expect(!tokenReport.availability(for: .traeCN).isReadable, "Trae CN encrypted DB honestly marked unreadable")
+expect(!tokenReport.availability(for: .doubaoWork).isReadable, "DoubaoWork encrypted DB honestly marked unreadable")
+
 // Optional live dry-run when invoked with `--live`
 if CommandLine.arguments.contains("--live") {
     let cfg = AgentPlaneRuntimeConfig.load()
@@ -287,6 +367,21 @@ if CommandLine.arguments.contains("--live") {
         ))
     }
     print("LIVE egress public=\(liveState.publicInfo?.country ?? "-") chatgpt=\(liveState.chatGPTTrace?.country ?? "-") gemini=\(liveState.geminiEdge?.country ?? "-")/\(liveState.geminiEdge?.eligibility.badgeText ?? "-")")
+    print("LIVE token history span: \(liveState.tokenUsage.historySpanLabel) (\(liveState.tokenUsage.dailyTrend.count) days)")
+    for s in liveState.tokenUsage.periods {
+        print(String(
+            format: "LIVE tokens [%@ %@] total=%@(%.1fCU) Codex=%@ AGY=%@ DSH=%@ Kimi=%@ Trae=%@",
+            s.period.shortLabel,
+            s.rangeLabel,
+            TokenBucket.formatCompact(s.total.totalTokens),
+            s.total.equivalentCU,
+            TokenBucket.formatCompact(s.bucket(for: .codex).totalTokens),
+            TokenBucket.formatCompact(s.bucket(for: .antigravity).totalTokens),
+            TokenBucket.formatCompact(s.bucket(for: .dsh).totalTokens),
+            TokenBucket.formatCompact(s.bucket(for: .kimiCode).totalTokens),
+            TokenBucket.formatCompact(s.bucket(for: .trae).totalTokens)
+        ))
+    }
 }
 
 print("AgentPlaneCoreCheck passed")

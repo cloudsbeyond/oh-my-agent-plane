@@ -99,6 +99,20 @@ final class AgentPlaneStore {
 
         let g = state.glyphSpec
         let p = state.dispatchPlan
+        let tokenLines = state.tokenUsage.periods.map { s -> String in
+            String(
+                format: "tokens_%@: range=%@ total=%@ cu=%.1f codex=%@ antigravity=%@ dsh=%@ kimi=%@ trae=%@",
+                s.period.rawValue,
+                s.rangeLabel,
+                TokenBucket.formatCompact(s.total.totalTokens),
+                s.total.equivalentCU,
+                TokenBucket.formatCompact(s.bucket(for: .codex).totalTokens),
+                TokenBucket.formatCompact(s.bucket(for: .antigravity).totalTokens),
+                TokenBucket.formatCompact(s.bucket(for: .dsh).totalTokens),
+                TokenBucket.formatCompact(s.bucket(for: .kimiCode).totalTokens),
+                TokenBucket.formatCompact(s.bucket(for: .trae).totalTokens)
+            )
+        }.joined(separator: "\n")
         let text = """
         oh-my-agent-plane status
         time: \(formatter.string(from: state.timestamp))
@@ -106,6 +120,7 @@ final class AgentPlaneStore {
         portfolio_compute: instant_burst=\(String(format: "%.2f", p.portfolioInstantBurstCU))CU monthly_deliverable=\(String(format: "%.1f/%.1f", p.portfolioMonthlyDeliverableCU, p.portfolioMonthlyTotalCU))CU daily_workday_budget=\(String(format: "%.2f", p.dailyWorkdayBudgetCU))CU
         dispatch_recommendation: \(p.headlineRecommendation)
         \(quotaLines)
+        \(tokenLines)
         public_ip: \(state.publicInfo?.ip ?? "UNKNOWN")
         public_country: \(state.publicInfo?.country ?? "UNKNOWN")
         public_city: \(state.publicInfo?.city ?? "UNKNOWN")
@@ -505,7 +520,11 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
 }
 
 @MainActor
-private func renderSanitizedPreviewAndExit(outputPath: String) {
+private func renderSanitizedPreviewAndExit(
+    outputPath: String,
+    expandTokenTrend: Bool = false,
+    scrollEarliestHistory: Bool = false
+) {
     let config = AgentPlaneRuntimeConfig.load()
     let store = AgentPlaneStore(config: config)
 
@@ -567,6 +586,8 @@ private func renderSanitizedPreviewAndExit(outputPath: String) {
 
         let vm = PlaneViewModel(expectedCountries: config.expectedCountries, launchAtLogin: true)
         vm.state = state
+        vm.forceShowTokenTrendPreview = expandTokenTrend
+        vm.previewScrollToEarliestHistory = scrollEarliestHistory
         let glyphImg = MenuBarGlyphRenderer.render(state.glyphSpec)
 
         let showcase = VStack(spacing: 8) {
@@ -623,10 +644,16 @@ private func renderSanitizedPreviewAndExit(outputPath: String) {
 let args = CommandLine.arguments
 if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
     let outPath = args[idx + 1]
+    let expandTrend = args.contains("--hover-token-trend")
+    let scrollEarliest = args.contains("--scroll-token-start")
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
-        renderSanitizedPreviewAndExit(outputPath: outPath)
+        renderSanitizedPreviewAndExit(
+            outputPath: outPath,
+            expandTokenTrend: expandTrend,
+            scrollEarliestHistory: scrollEarliest
+        )
     }
     app.run()
 } else {

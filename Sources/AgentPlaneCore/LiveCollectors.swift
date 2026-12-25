@@ -20,6 +20,10 @@ public struct AgentPlaneRuntimeConfig: Sendable {
     public let kimiHome: URL
     public let codexHome: URL
     public let geminiAgyHome: URL
+    public let dshHome: URL
+    public let traeHome: URL
+    public let traeCNHome: URL
+    public let doubaoWorkAppSupport: URL
 
     public let workSchedule: WorkScheduleConfig
     public let forecastPolicy: ForecastPolicyConfig
@@ -101,6 +105,10 @@ public struct AgentPlaneRuntimeConfig: Sendable {
             kimiHome: URL(fileURLWithPath: values["KIMI_HOME"] ?? homeDirectory.appendingPathComponent(".kimi-code").path),
             codexHome: URL(fileURLWithPath: values["CODEX_HOME"] ?? homeDirectory.appendingPathComponent(".codex").path),
             geminiAgyHome: URL(fileURLWithPath: values["GEMINI_AGY_HOME"] ?? homeDirectory.appendingPathComponent(".gemini/antigravity").path),
+            dshHome: URL(fileURLWithPath: values["DSH_HOME"] ?? homeDirectory.appendingPathComponent(".dsh").path),
+            traeHome: URL(fileURLWithPath: values["TRAE_HOME"] ?? homeDirectory.appendingPathComponent(".trae").path),
+            traeCNHome: URL(fileURLWithPath: values["TRAE_CN_HOME"] ?? homeDirectory.appendingPathComponent(".trae-cn").path),
+            doubaoWorkAppSupport: URL(fileURLWithPath: values["DOUBAOWORK_HOME"] ?? homeDirectory.appendingPathComponent("Library/Application Support/DoubaoWork").path),
             workSchedule: WorkScheduleConfig.fromConfigValues(values),
             forecastPolicy: ForecastPolicyConfig.fromConfigValues(values),
             billingConfig: BillingCycleConfig.fromConfigValues(values),
@@ -153,6 +161,7 @@ public struct AgentPlaneState: Sendable {
 
     public var quotas: [AgentQuotaSnapshot]
     public var dispatchPlan: DispatchPlan
+    public var tokenUsage: TokenUsageReport
     public var glyphSpec: MenuBarGlyphSpec
 
     public init(
@@ -176,6 +185,7 @@ public struct AgentPlaneState: Sendable {
             insights: [],
             agentForecasts: []
         ),
+        tokenUsage: TokenUsageReport = .empty,
         glyphSpec: MenuBarGlyphSpec = MenuBarGlyphSpec()
     ) {
         self.timestamp = timestamp
@@ -192,6 +202,7 @@ public struct AgentPlaneState: Sendable {
         self.geminiEdgeError = geminiEdgeError
         self.quotas = quotas
         self.dispatchPlan = dispatchPlan
+        self.tokenUsage = tokenUsage
         self.glyphSpec = glyphSpec
     }
 }
@@ -209,11 +220,13 @@ public enum AgentPlaneCollector {
         async let chatTraceTask = fetchChatGPTTrace(traceURL: config.chatGPTTraceURL, apiURL: config.chatGPTAPIURL)
         async let geminiProbeTask = fetchGeminiEdge(edgeURL: config.geminiEdgeTraceURL, webURL: config.geminiWebURL)
         async let quotasTask = collectQuotas(config: config, now: now)
+        async let tokenUsageTask = collectTokenUsage(config: config, now: now)
 
         let pub = await publicTask
         let chat = await chatTraceTask
         let gemProbe = await geminiProbeTask
         let quotas = await quotasTask
+        let tokenUsage = await tokenUsageTask
 
         var resolvedGeminiEdge = gemProbe.trace
         if let geminiQuota = quotas.first(where: { $0.agent == .gemini }) {
@@ -279,8 +292,30 @@ public enum AgentPlaneCollector {
             geminiEdgeError: gemProbe.error,
             quotas: quotas,
             dispatchPlan: plan,
+            tokenUsage: tokenUsage,
             glyphSpec: glyph
         )
+    }
+
+    private static func collectTokenUsage(config: AgentPlaneRuntimeConfig, now: Date) async -> TokenUsageReport {
+        await Task.detached(priority: .utility) {
+            let cacheURL = config.stateDirectory.appendingPathComponent("token-usage-cache-v2.json")
+            let ledgerURL = config.stateDirectory.appendingPathComponent("token-daily-ledger-v1.json")
+            return LocalTokenUsageCollector.collect(
+                kimiHome: config.kimiHome,
+                codexHome: config.codexHome,
+                geminiAgyHome: config.geminiAgyHome,
+                dshHome: config.dshHome,
+                traeHome: config.traeHome,
+                traeCNHome: config.traeCNHome,
+                doubaoWorkAppSupport: config.doubaoWorkAppSupport,
+                cacheFileURL: cacheURL,
+                ledgerFileURL: ledgerURL,
+                workdays: config.workSchedule.workdays,
+                now: now,
+                timeZone: config.workSchedule.timeZone
+            )
+        }.value
     }
 
     // MARK: - Egress Probes

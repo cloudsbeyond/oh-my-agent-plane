@@ -7,6 +7,8 @@ final class PlaneViewModel: ObservableObject {
     @Published var state = AgentPlaneState()
     @Published var isRefreshing = false
     @Published var launchAtLogin = false
+    var forceShowTokenTrendPreview = false
+    var previewScrollToEarliestHistory = false
     let expectedCountries: Set<String>
 
     var onRefresh: (() -> Void)?
@@ -38,7 +40,7 @@ struct PlanePopoverView: View {
     @ObservedObject var model: PlaneViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             // 1/3: Multi-Agent Supply Gates, Normalized Compute & Monthly Billing Cycles
             AgentQuotasSectionView(plan: model.state.dispatchPlan)
 
@@ -46,6 +48,15 @@ struct PlanePopoverView: View {
 
             // 1/3: Visual Supply-Demand & 7-Day Compute Orchestration Deck
             ForecastPlanningSectionView(plan: model.state.dispatchPlan)
+
+            Divider()
+
+            // Compact 7-Agent Rolling Token Consumption Matrix & Constant-Geometry Scrollable History Trend
+            TokenUsageSectionView(
+                report: model.state.tokenUsage,
+                unitName: model.state.dispatchPlan.unitName,
+                previewScrollToEarliest: model.previewScrollToEarliestHistory
+            )
 
             Divider()
 
@@ -60,8 +71,8 @@ struct PlanePopoverView: View {
             // Footer Actions & Two-Row Glyph Legend
             FooterBarView(model: model)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
         .frame(width: 420)
     }
 }
@@ -171,8 +182,8 @@ private struct AgentQuotaCardView: View {
 
             MonthlyCycleBarView(monthly: month, regime: forecast.regime)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4.5)
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(Color.primary.opacity(isRecommended ? 0.055 : 0.03))
@@ -567,7 +578,7 @@ private struct SevenDayComputeTimelineView: View {
                             )
                         }
                     }
-                    .frame(height: 50)
+                    .frame(height: 40)
 
                     // Day axis label
                     Text(pt.shortDayLabel)
@@ -713,6 +724,757 @@ private struct InteractivePlanningReadoutStrip: View {
             plan.headlineRecommendation,
             subLine
         )
+    }
+}
+
+private enum TokenClientPalette {
+    static func color(for client: TokenClientKind) -> Color {
+        switch client {
+        case .antigravity:
+            return Color(red: 0.22, green: 0.53, blue: 0.96) // Sky-Cobalt
+        case .codex:
+            return Color(red: 0.55, green: 0.36, blue: 0.95) // Indigo-Violet
+        case .dsh:
+            return Color(red: 0.05, green: 0.60, blue: 0.58) // Cyan-Teal
+        case .kimiCode:
+            return Color(red: 0.07, green: 0.73, blue: 0.51) // Mint-Emerald
+        case .trae:
+            return Color(red: 0.92, green: 0.44, blue: 0.14) // Coral-Orange
+        case .traeCN:
+            return Color(red: 0.78, green: 0.35, blue: 0.58) // Rose-Slate
+        case .doubaoWork:
+            return Color(red: 0.32, green: 0.47, blue: 0.78) // Royal-Slate
+        }
+    }
+}
+
+// MARK: - Compact 7-Agent Rolling Token Matrix & Scrollable Full-History Trend
+
+private struct TokenMatrixFocus: Equatable {
+    let client: TokenClientKind? // nil = 合计 (all readable clients)
+    let period: TokenPeriodKind
+}
+
+private struct TokenUsageSectionView: View {
+    let report: TokenUsageReport
+    let unitName: String
+    var previewScrollToEarliest: Bool = false
+
+    @State private var hoveredFocus: TokenMatrixFocus?
+    @State private var pinnedFocus: TokenMatrixFocus?
+    @State private var hoveredDayKey: String?
+    @State private var pinnedDayKey: String?
+
+    private var activeFocus: TokenMatrixFocus {
+        hoveredFocus ?? pinnedFocus ?? TokenMatrixFocus(client: nil, period: .rolling30d)
+    }
+
+    private var activeDayKey: String? {
+        hoveredDayKey ?? pinnedDayKey
+    }
+
+    private var isPinned: Bool {
+        pinnedFocus != nil || pinnedDayKey != nil
+    }
+
+    private static let readableRowOrder: [TokenClientKind?] = [
+        nil,
+        .codex,
+        .antigravity,
+        .dsh,
+        .kimiCode,
+        .trae,
+    ]
+    private static let extraClients: [TokenClientKind] = [.traeCN, .doubaoWork]
+    private static let dayPeriods: [TokenPeriodKind] = [.today, .yesterday]
+    private static let rollingPeriods: [TokenPeriodKind] = [.rolling7d, .rolling30d]
+    private static let cumulativePeriods: [TokenPeriodKind] = [.allTime]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("Token 消耗统计（多端滚动与历史账本）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if isPinned {
+                    Button("已锁定 · 清除") {
+                        pinnedFocus = nil
+                        pinnedDayKey = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                } else {
+                    Text("悬停切换维度 · 双指左右滑动回溯")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if report.periods.isEmpty {
+                Text("正在汇总本机 7 端 Token 历史账本...")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 2) {
+                    headerRow
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 1)
+
+                    ForEach(Array(Self.readableRowOrder.enumerated()), id: \.offset) { _, clientOpt in
+                        matrixRow(client: clientOpt)
+                    }
+
+                    // Render Trae CN / DoubaoWork individually if plaintext ledger ever becomes available, else compact 1-line paired row
+                    let readableExtras = Self.extraClients.filter { report.availability(for: $0).isReadable }
+                    let unavailableExtras = Self.extraClients.filter { !report.availability(for: $0).isReadable }
+                    ForEach(readableExtras) { c in
+                        matrixRow(client: c)
+                    }
+                    if !unavailableExtras.isEmpty {
+                        compactEncryptedClientsRow(unavailableExtras)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.03)))
+
+                // Always mounted with constant geometry -> zero NSPopover window resize & zero hover flicker
+                if !report.dailyTrend.isEmpty {
+                    TokenHistoricalTrendDrawer(
+                        report: report,
+                        unitName: unitName,
+                        focus: activeFocus,
+                        activeDayKey: activeDayKey,
+                        startAtEarliest: previewScrollToEarliest,
+                        onHoverDay: { key in hoveredDayKey = key },
+                        onTapDay: { key in
+                            if pinnedDayKey == key {
+                                pinnedDayKey = nil
+                            } else {
+                                pinnedDayKey = key
+                                if pinnedFocus == nil {
+                                    pinnedFocus = activeFocus
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 4) {
+            Text("Agent")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .frame(width: 78, alignment: .leading)
+
+            periodHeaderGroup(Self.dayPeriods)
+            verticalGroupHairline
+            periodHeaderGroup(Self.rollingPeriods)
+            verticalGroupHairline
+            periodHeaderGroup(Self.cumulativePeriods)
+        }
+    }
+
+    private func periodHeaderGroup(_ kinds: [TokenPeriodKind]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(kinds) { kind in
+                let isColHighlighted = (hoveredFocus?.period == kind || pinnedFocus?.period == kind)
+                Text(kind.shortLabel)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(isColHighlighted ? Color.accentColor : Color.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.vertical, 1)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside {
+                            hoveredFocus = TokenMatrixFocus(client: pinnedFocus?.client, period: kind)
+                        } else if hoveredFocus?.period == kind && hoveredFocus?.client == pinnedFocus?.client {
+                            hoveredFocus = nil
+                        }
+                    }
+                    .onTapGesture {
+                        let target = TokenMatrixFocus(client: pinnedFocus?.client, period: kind)
+                        pinnedFocus = (pinnedFocus == target) ? nil : target
+                    }
+            }
+        }
+    }
+
+    private func matrixRow(client: TokenClientKind?) -> some View {
+        let isTotal = (client == nil)
+        let avail = client.map { report.availability(for: $0) } ?? .available
+        let isRowSelected = activeFocus.client == client && (hoveredFocus != nil || pinnedFocus != nil)
+
+        return HStack(spacing: 4) {
+            HStack(spacing: 4.5) {
+                if let client {
+                    Circle()
+                        .fill(TokenClientPalette.color(for: client).opacity(avail.isReadable ? 1.0 : 0.45))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(client.displayName)
+                        .font(.system(size: 10.2, weight: .medium))
+                        .foregroundStyle(isRowSelected ? Color.accentColor : (avail.isReadable ? Color.primary : Color.secondary))
+                        .lineLimit(1)
+                } else {
+                    Text("∑ 合计")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isRowSelected ? Color.accentColor : Color.primary)
+                }
+            }
+            .frame(width: 78, alignment: .leading)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside {
+                    hoveredFocus = TokenMatrixFocus(client: client, period: activeFocus.period)
+                } else if hoveredFocus?.client == client {
+                    hoveredFocus = nil
+                }
+            }
+            .onTapGesture {
+                let target = TokenMatrixFocus(client: client, period: activeFocus.period)
+                pinnedFocus = (pinnedFocus == target) ? nil : target
+            }
+
+            if avail.isReadable {
+                periodCellGroup(Self.dayPeriods, client: client, isTotal: isTotal)
+                verticalGroupHairline
+                periodCellGroup(Self.rollingPeriods, client: client, isTotal: isTotal)
+                verticalGroupHairline
+                periodCellGroup(Self.cumulativePeriods, client: client, isTotal: isTotal)
+            } else {
+                HStack(spacing: 4) {
+                    Spacer()
+                    Text(avail.compactBadge)
+                        .font(.system(size: 9.2))
+                        .foregroundStyle(isRowSelected ? Color.accentColor : Color.secondary.opacity(0.55))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.vertical, 1)
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside {
+                        hoveredFocus = TokenMatrixFocus(client: client, period: activeFocus.period)
+                    } else if hoveredFocus?.client == client {
+                        hoveredFocus = nil
+                    }
+                }
+                .onTapGesture {
+                    let target = TokenMatrixFocus(client: client, period: activeFocus.period)
+                    pinnedFocus = (pinnedFocus == target) ? nil : target
+                }
+            }
+        }
+        .padding(.vertical, 1.0)
+        .background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(isTotal ? Color.primary.opacity(0.035) : (isRowSelected ? Color.accentColor.opacity(0.07) : Color.clear))
+        )
+    }
+
+    private func periodCellGroup(_ kinds: [TokenPeriodKind], client: TokenClientKind?, isTotal: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach(kinds) { kind in
+                let bucket = report.summary(for: kind)?.bucket(for: client) ?? .zero
+                let cellFocus = TokenMatrixFocus(client: client, period: kind)
+                let isCellSelected = (hoveredFocus == cellFocus || pinnedFocus == cellFocus)
+                Text(TokenBucket.formatCompact(bucket.totalTokens))
+                    .font(.system(size: 10, weight: isTotal ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(
+                        isCellSelected
+                            ? Color.accentColor
+                            : (bucket.isEmpty ? Color.secondary.opacity(0.42) : (isTotal ? Color.primary : Color.secondary))
+                    )
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.vertical, 1)
+                    .padding(.horizontal, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(isCellSelected ? Color.accentColor.opacity(0.13) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside {
+                            hoveredFocus = cellFocus
+                        } else if hoveredFocus == cellFocus {
+                            hoveredFocus = nil
+                        }
+                    }
+                    .onTapGesture {
+                        pinnedFocus = (pinnedFocus == cellFocus) ? nil : cellFocus
+                    }
+            }
+        }
+    }
+
+    private func compactEncryptedClientsRow(_ clients: [TokenClientKind]) -> some View {
+        HStack(spacing: 6) {
+            ForEach(clients) { c in
+                let isSelected = (activeFocus.client == c && (hoveredFocus != nil || pinnedFocus != nil))
+                HStack(spacing: 3.5) {
+                    Circle()
+                        .fill(TokenClientPalette.color(for: c).opacity(0.5))
+                        .frame(width: 5, height: 5)
+                    Text(c.displayName)
+                        .font(.system(size: 9.6, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside {
+                        hoveredFocus = TokenMatrixFocus(client: c, period: activeFocus.period)
+                    } else if hoveredFocus?.client == c {
+                        hoveredFocus = nil
+                    }
+                }
+                .onTapGesture {
+                    let target = TokenMatrixFocus(client: c, period: activeFocus.period)
+                    pinnedFocus = (pinnedFocus == target) ? nil : target
+                }
+            }
+
+            Spacer()
+
+            Text("本地库加密 / 无明文 Token 账本")
+                .font(.system(size: 9.1))
+                .foregroundStyle(Color.secondary.opacity(0.55))
+                .lineLimit(1)
+        }
+        .padding(.top, 1.5)
+    }
+
+    private var verticalGroupHairline: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.08))
+            .frame(width: 1, height: 13)
+    }
+}
+
+/// Reference-type holder for AppKit scroll-wheel event monitor so attaching/detaching on hover triggers zero SwiftUI @State re-renders.
+@MainActor
+private final class ChartWheelMonitorController: ObservableObject {
+    private var monitor: Any?
+    var isActive = false
+    var onDeltaDays: ((Double) -> Void)?
+
+    func setActive(_ active: Bool) {
+        isActive = active
+        if active {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.isActive else { return event }
+                let primaryDelta = abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY)
+                    ? event.scrollingDeltaX
+                    : event.scrollingDeltaY
+                let scaled = event.hasPreciseScrollingDeltas ? (primaryDelta / 10.0) : (primaryDelta * 2.5)
+                if abs(scaled) > 0.01 {
+                    self.onDeltaDays?(Double(scaled))
+                }
+                return nil
+            }
+        } else if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+    }
+}
+
+private struct TokenHistoricalTrendDrawer: View {
+    let report: TokenUsageReport
+    let unitName: String
+    let focus: TokenMatrixFocus
+    let activeDayKey: String?
+    var startAtEarliest: Bool = false
+    let onHoverDay: (String?) -> Void
+    let onTapDay: (String) -> Void
+
+    private static let visibleWindowSize = 32
+    private static let stackOrder: [TokenClientKind] = [
+        .trae,
+        .kimiCode,
+        .dsh,
+        .antigravity,
+        .codex,
+    ]
+
+    /// Days offset backward from Today (`0` = latest 32 days ending Today; `maxOffset` = earliest 32 days).
+    @State private var offsetFromToday: Double?
+    @State private var dragStartOffset: Double?
+    @StateObject private var wheelController = ChartWheelMonitorController()
+
+    private var maxOffset: Int {
+        max(0, report.dailyTrend.count - Self.visibleWindowSize)
+    }
+
+    private var effectiveOffset: Int {
+        if let current = offsetFromToday {
+            return min(max(Int(current.rounded()), 0), maxOffset)
+        }
+        return startAtEarliest ? maxOffset : 0
+    }
+
+    private var visibleRange: Range<Int> {
+        let total = report.dailyTrend.count
+        guard total > 0 else { return 0..<0 }
+        let endExclusive = max(1, total - effectiveOffset)
+        let start = max(0, endExclusive - Self.visibleWindowSize)
+        return start..<endExclusive
+    }
+
+    private var visiblePoints: ArraySlice<DailyTokenPoint> {
+        report.dailyTrend[visibleRange]
+    }
+
+    private var periodSummary: TokenPeriodSummary? {
+        report.summary(for: focus.period)
+    }
+
+    private var maxDailyTokens: Double {
+        let globalPeak = report.dailyTrend
+            .map { Double($0.bucket(for: focus.client).totalTokens) }
+            .max() ?? 1.0
+        let windowPeak = visiblePoints
+            .map { Double($0.bucket(for: focus.client).totalTokens) }
+            .max() ?? 0.0
+        return max(windowPeak, max(globalPeak * 0.08, 1.0))
+    }
+
+    private func dampedFraction(_ tokens: Int64, maxTokens: Double) -> Double {
+        guard tokens > 0, maxTokens > 0 else { return 0.0 }
+        let ratio = min(max(Double(tokens) / maxTokens, 0.0), 1.0)
+        return pow(ratio, 0.55)
+    }
+
+    var body: some View {
+        let scaleMax = maxDailyTokens
+        let activeSummary = periodSummary
+        let totalDays = report.dailyTrend.count
+        let slice = Array(visiblePoints)
+        let winFirst = slice.first.map { "\($0.yearMonthLabel)/\(String($0.dateLabel.suffix(2)))" } ?? "--"
+        let winLast = slice.last?.dateLabel ?? "--"
+
+        VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
+                // Non-truncating Navigation Header
+                HStack(spacing: 5) {
+                    Text("视窗 \(winFirst)→\(winLast)（全史\(totalDays)天）")
+                        .font(.system(size: 9.2, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    HStack(spacing: 4) {
+                        navButton("⏮ 首日", disabled: effectiveOffset >= maxOffset) {
+                            offsetFromToday = Double(maxOffset)
+                        }
+                        navButton("◀ -14d", disabled: effectiveOffset >= maxOffset) {
+                            offsetFromToday = Double(min(maxOffset, effectiveOffset + 14))
+                        }
+                        navButton("+14d ▶", disabled: effectiveOffset <= 0) {
+                            offsetFromToday = Double(max(0, effectiveOffset - 14))
+                        }
+                        navButton("今日 ⏭", disabled: effectiveOffset <= 0) {
+                            offsetFromToday = 0
+                        }
+                    }
+                }
+
+                // Pure-SwiftUI 32-Bar Sliding Viewport: decoupled bar row + axis row so all 32 bars share 100% equal width
+                VStack(spacing: 2) {
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(slice) { pt in
+                            dayBarColumn(
+                                point: pt,
+                                scaleMax: scaleMax,
+                                activeSummary: activeSummary
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    axisTickRow(slice: slice)
+                }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    wheelController.onDeltaDays = { deltaDays in
+                        let base = offsetFromToday ?? Double(effectiveOffset)
+                        offsetFromToday = min(max(base + deltaDays, 0.0), Double(maxOffset))
+                    }
+                    wheelController.setActive(inside)
+                }
+                .onDisappear {
+                    wheelController.setActive(false)
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { value in
+                            if dragStartOffset == nil {
+                                dragStartOffset = Double(effectiveOffset)
+                            }
+                            let deltaDays = Double(value.translation.width / 10.5)
+                            let base = dragStartOffset ?? Double(effectiveOffset)
+                            offsetFromToday = min(max(base + deltaDays, 0.0), Double(maxOffset))
+                        }
+                        .onEnded { _ in
+                            dragStartOffset = nil
+                        }
+                )
+
+                // Interactive Full-History Scrubber Bar (shows current 32-day viewport position across all 220+ days)
+                if maxOffset > 0 {
+                    fullHistoryScrubber(totalDays: totalDays)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 5)
+            .padding(.bottom, 4)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.025)))
+
+            // Strict constant-height 2-line Detail Readout Strip (prevents any vertical layout shift on hover)
+            let info = detailReadout
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(info.primary)
+                    .font(.system(size: 10.0, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(info.secondary)
+                    .font(.system(size: 9.4))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4.5)
+            .frame(maxWidth: .infinity, minHeight: 33, maxHeight: 33, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 6).fill(info.tint.opacity(0.08)))
+        }
+    }
+
+    private func fullHistoryScrubber(totalDays: Int) -> some View {
+        let earliestLabel = report.dailyTrend.first.map { $0.yearMonthLabel } ?? ""
+        let latestLabel = report.dailyTrend.last.map { $0.dateLabel } ?? ""
+        return HStack(spacing: 5) {
+            Text(earliestLabel)
+                .font(.system(size: 8.2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+
+            GeometryReader { geo in
+                let trackW = max(geo.size.width, 1)
+                let thumbRatio = min(max(CGFloat(Self.visibleWindowSize) / CGFloat(max(totalDays, 1)), 0.10), 1.0)
+                let thumbW = max(18, trackW * thumbRatio)
+                let movableW = max(trackW - thumbW, 0)
+                // progress = 0 at earliest (left), 1 at Today (right)
+                let progress = maxOffset > 0 ? CGFloat(maxOffset - effectiveOffset) / CGFloat(maxOffset) : 1.0
+                let thumbX = movableW * progress
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 5)
+
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.55))
+                        .frame(width: thumbW, height: 5)
+                        .offset(x: thumbX)
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            let clampedX = min(max(val.location.x - thumbW / 2, 0), max(movableW, 1))
+                            let frac = movableW > 0 ? (clampedX / movableW) : 1.0
+                            offsetFromToday = Double(maxOffset) * Double(1.0 - frac)
+                        }
+                )
+            }
+            .frame(height: 6)
+
+            Text(latestLabel)
+                .font(.system(size: 8.2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 1)
+    }
+
+    private func navButton(_ label: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .font(.system(size: 8.6, weight: .medium, design: .monospaced))
+            .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1.5)
+            .background(RoundedRectangle(cornerRadius: 3.5).fill(Color.primary.opacity(disabled ? 0.025 : 0.06)))
+    }
+
+    private func axisTickRow(slice: [DailyTokenPoint]) -> some View {
+        let n = slice.count
+        let indices: [Int] = {
+            guard n > 1 else { return n == 1 ? [0] : [] }
+            let raw = [0, n / 4, n / 2, (3 * n) / 4, n - 1]
+            var uniq: [Int] = []
+            for idx in raw where !uniq.contains(idx) {
+                uniq.append(idx)
+            }
+            return uniq
+        }()
+        let globalLastID = report.dailyTrend.last?.id
+        return HStack(spacing: 0) {
+            ForEach(Array(indices.enumerated()), id: \.element) { pos, idx in
+                let pt = slice[idx]
+                let label = (pt.id == globalLastID) ? "今日 \(pt.dateLabel)" : pt.dateLabel
+                Text(label)
+                    .font(.system(size: 8.3, design: .monospaced))
+                    .foregroundStyle(Color.secondary.opacity(0.72))
+                    .lineLimit(1)
+                if pos < indices.count - 1 {
+                    Spacer(minLength: 4)
+                }
+            }
+        }
+        .frame(height: 11)
+    }
+
+    private func dayBarColumn(
+        point pt: DailyTokenPoint,
+        scaleMax: Double,
+        activeSummary: TokenPeriodSummary?
+    ) -> some View {
+        let inPeriod: Bool = {
+            guard let s = activeSummary else { return true }
+            return pt.id >= s.startDateKey && pt.id <= s.endDateKey
+        }()
+        let isDayHovered = (activeDayKey == pt.id)
+        let barOpacity: Double = isDayHovered ? 1.0 : (inPeriod ? 0.90 : 0.30)
+        let dayBucket = pt.bucket(for: focus.client)
+        let totalFrac = dampedFraction(dayBucket.totalTokens, maxTokens: scaleMax)
+        let maxBarHeight: CGFloat = 34.0
+        let totalBarH = dayBucket.totalTokens > 0 ? max(2.5, maxBarHeight * CGFloat(totalFrac)) : 0
+
+        return GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(
+                        isDayHovered
+                            ? Color.accentColor.opacity(0.18)
+                            : (pt.isFirstOfMonth
+                                ? Color.accentColor.opacity(0.09)
+                                : (inPeriod ? Color.primary.opacity(0.045) : Color.primary.opacity(0.02)))
+                    )
+                    .frame(width: w, height: maxBarHeight)
+
+                if totalBarH > 0 {
+                    if let singleClient = focus.client {
+                        RoundedRectangle(cornerRadius: 1.8)
+                            .fill(TokenClientPalette.color(for: singleClient).opacity(barOpacity))
+                            .frame(width: w * 0.80, height: totalBarH)
+                    } else {
+                        let dayTot = max(Double(pt.total.totalTokens), 1.0)
+                        VStack(spacing: 0) {
+                            ForEach(Self.stackOrder) { client in
+                                let cTok = pt.bucket(for: client).totalTokens
+                                if cTok > 0 {
+                                    let segH = totalBarH * CGFloat(Double(cTok) / dayTot)
+                                    Rectangle()
+                                        .fill(TokenClientPalette.color(for: client).opacity(barOpacity))
+                                        .frame(height: max(1.2, segH))
+                                }
+                            }
+                        }
+                        .frame(width: w * 0.80, height: totalBarH)
+                        .clipShape(RoundedRectangle(cornerRadius: 1.8))
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: maxBarHeight)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            onHoverDay(inside ? pt.id : nil)
+        }
+        .onTapGesture {
+            onTapDay(pt.id)
+        }
+    }
+
+    private var detailReadout: (tint: Color, primary: String, secondary: String) {
+        if let client = focus.client {
+            let avail = report.availability(for: client)
+            if !avail.isReadable {
+                return (
+                    TokenClientPalette.color(for: client),
+                    "\(client.displayName) · 暂无法读取明文 Token 历史账本",
+                    avail.detailReason
+                )
+            }
+        }
+
+        let scopeName = focus.client?.displayName ?? "多端合计"
+        let tint = focus.client.map { TokenClientPalette.color(for: $0) } ?? Color.accentColor
+
+        if let dayKey = activeDayKey,
+           let pt = report.dailyTrend.first(where: { $0.id == dayKey })
+        {
+            let b = pt.bucket(for: focus.client)
+            let p = String(
+                format: "%@ %@ · %@ %@ Token（≈%.1f%@）",
+                pt.id,
+                pt.weekdayLabel,
+                scopeName,
+                TokenBucket.formatCompact(b.totalTokens),
+                b.equivalentCU,
+                unitName
+            )
+            let s: String = {
+                if focus.client == nil {
+                    let parts = [TokenClientKind.codex, .antigravity, .dsh, .kimiCode, .trae].compactMap { c -> String? in
+                        let v = pt.bucket(for: c).totalTokens
+                        guard v > 0 else { return nil }
+                        return "\(c.shortTag):\(TokenBucket.formatCompact(v))"
+                    }
+                    let split = parts.isEmpty ? "当日无消耗" : parts.joined(separator: " · ")
+                    return "\(split) ｜ 入:\(TokenBucket.formatCompact(b.uncachedInputTokens)) 缓:\(TokenBucket.formatCompact(b.cachedInputTokens)) 出:\(TokenBucket.formatCompact(b.outputTokens))"
+                }
+                return "构成：非缓存输入 \(TokenBucket.formatCompact(b.uncachedInputTokens)) · 缓存读取 \(TokenBucket.formatCompact(b.cachedInputTokens)) · 输出 \(TokenBucket.formatCompact(b.outputTokens))"
+            }()
+            return (tint, p, s)
+        }
+
+        if let sum = periodSummary {
+            let b = sum.bucket(for: focus.client)
+            let avgPerDay = b.totalTokens / Int64(max(1, sum.dayCount))
+            let avgText = sum.dayCount > 1 ? " · 日均\(TokenBucket.formatCompact(avgPerDay))" : ""
+            let p = String(
+                format: "%@ · %@ %@：%@ Token（≈%.1f%@%@）",
+                scopeName,
+                sum.period.fullLabel,
+                sum.rangeLabel,
+                TokenBucket.formatCompact(b.totalTokens),
+                b.equivalentCU,
+                unitName,
+                avgText
+            )
+            let s = "构成：非缓存输入 \(TokenBucket.formatCompact(b.uncachedInputTokens)) · 缓存读取 \(TokenBucket.formatCompact(b.cachedInputTokens)) · 输出 \(TokenBucket.formatCompact(b.outputTokens))"
+            return (tint, p, s)
+        }
+
+        return (tint, "\(scopeName) 历史每日趋势", "双指左右滑动、拖拽进度条或点 ◀▶ 回溯历史，悬停/点击单日柱查看明细")
     }
 }
 

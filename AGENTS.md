@@ -16,6 +16,7 @@ Repository structure:
   - `QuotaModels.swift`: unified quota snapshots and zero-secret CLI/RPC output parsers (`KimiQuotaParser`, `ChatGPTQuotaParser`, `GeminiQuotaParser`).
   - `SupplyCycleModels.swift`: per-agent monthly billing cycle resolver, heterogeneous supply topology detection (`5h` burst valve vs `7d` weekly reservoir vs monthly cap), local non-secret historical cycle extractors, `ComputeCapacityProfile` (`CU`), and single-icon `MenuBarGlyphSpec`.
   - `ForecastEngine.swift`: `WorkScheduleCalendar` effective work-hour integrator, supply-demand regime classifier (`断供冷却` / `路由受限` / `突发阀控速` / `供不应求` / `供需均衡` / `临期富余`), and `CU`-weighted cross-subscription dispatch planner.
+  - `TokenUsageModels.swift`: zero-secret 7-agent rolling token usage aggregator (`Antigravity`, `Codex`, `DSH`, `Kimi Code`, `Trae`, plus encrypted-DB diagnostic detection for `Trae CN` and `DoubaoWork`) across `今日` / `昨日` / `近7d` / `近30d` / `累计`, backed by an incremental file cache (`token-usage-cache-v2.json`) and a permanent daily historical ledger (`token-daily-ledger-v1.json`) surviving upstream log rotation.
   - `QuotaHistoryTracker.swift`: rolling 6h burn-rate point buffer and 40-day weekly-cycle peak ledger.
   - `LiveCollectors.swift`: concurrent async probes (`URLSession` with `/usr/bin/curl` POSIX-socket fallback for ad-hoc signed `.app` bundles) and CLI/RPC collectors.
 - `Sources/OhMyAgentPlane/` — macOS status bar app executable:
