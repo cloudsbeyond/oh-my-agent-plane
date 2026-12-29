@@ -63,7 +63,9 @@ public struct PublicIPProbe: Equatable, Sendable {
         let urlString = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
         guard
             let adapter = PublicIPProbeAdapter(rawValue: adapterName),
-            let url = URL(string: urlString)
+            let url = URL(string: urlString),
+            let scheme = url.scheme?.lowercased(),
+            scheme == "http" || scheme == "https"
         else {
             return nil
         }
@@ -360,9 +362,22 @@ public enum EgressAlertPolicy {
         return expectedCountries.contains(country.uppercased())
     }
 
-    /// Backwards-compatible alias.
-    public static func isTraceCountryExpected(_ country: String?, expectedCountries: Set<String>) -> Bool {
-        isCountryExpected(country, expectedCountries: expectedCountries)
+    /// Fires only when entering an unexpected country or switching to a different unexpected country (prevents 5-min banner spam).
+    public static func shouldNotifyUnexpectedTransition(
+        previousCountry: String?,
+        currentCountry: String?,
+        expectedCountries: Set<String>
+    ) -> Bool {
+        guard let curr = currentCountry?.uppercased(), !curr.isEmpty, !expectedCountries.contains(curr) else {
+            return false
+        }
+        guard let prev = previousCountry?.uppercased(), !prev.isEmpty else {
+            return true
+        }
+        if expectedCountries.contains(prev) {
+            return true
+        }
+        return prev != curr
     }
 }
 
@@ -403,11 +418,6 @@ public enum CountryDisplay {
             return "\(flag) \(code)"
         }
         return code
-    }
-
-    public static func flagOnly(for rawCode: String?) -> String {
-        guard let code = normalizedCode(rawCode) else { return "🌐" }
-        return flagEmoji(for: code) ?? code
     }
 
     private static func normalizedCode(_ rawCode: String?) -> String? {

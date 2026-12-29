@@ -4,26 +4,41 @@ import Foundation
 import SwiftUI
 import UserNotifications
 
-final class AgentPlaneStore {
-    private let config: AgentPlaneRuntimeConfig
+final class AgentPlaneStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _config: AgentPlaneRuntimeConfig
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    var config: AgentPlaneRuntimeConfig {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _config
+        }
+        set {
+            lock.lock()
+            _config = newValue
+            lock.unlock()
+        }
+    }
+
     init(config: AgentPlaneRuntimeConfig) {
-        self.config = config
+        self._config = config
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
 
     func previousAlertSnapshot() -> PersistedAlertSnapshot? {
-        let url = config.stateDirectory.appendingPathComponent("latest-alert-state.json")
+        let cfg = config
+        let url = cfg.stateDirectory.appendingPathComponent("latest-alert-state.json")
         if let data = try? Data(contentsOf: url),
            let decoded = try? decoder.decode(PersistedAlertSnapshot.self, from: data)
         {
             return decoded
         }
-        let legacyURL = config.stateDirectory.appendingPathComponent("latest-snapshot.json")
+        let legacyURL = cfg.stateDirectory.appendingPathComponent("latest-snapshot.json")
         if let data = try? Data(contentsOf: legacyURL),
            let legacy = try? decoder.decode(EgressSnapshot.self, from: data)
         {
@@ -41,39 +56,31 @@ final class AgentPlaneStore {
     }
 
     func saveBurnHistory(_ points: [RecordedWindowPoint]) {
-        try? FileManager.default.createDirectory(at: config.stateDirectory, withIntermediateDirectories: true)
+        let dir = config.stateDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? encoder.encode(points) {
-            try? data.write(to: config.stateDirectory.appendingPathComponent("quota-burn-history.json"), options: .atomic)
-        }
-    }
-
-    func loadMonthlyCycleLedger() -> [PersistedWeeklyCycleEntry] {
-        let url = config.stateDirectory.appendingPathComponent("monthly-cycle-ledger.json")
-        guard let data = try? Data(contentsOf: url),
-              let entries = try? decoder.decode([PersistedWeeklyCycleEntry].self, from: data)
-        else { return [] }
-        return entries
-    }
-
-    func saveMonthlyCycleLedger(_ entries: [PersistedWeeklyCycleEntry]) {
-        try? FileManager.default.createDirectory(at: config.stateDirectory, withIntermediateDirectories: true)
-        if let data = try? encoder.encode(entries) {
-            try? data.write(to: config.stateDirectory.appendingPathComponent("monthly-cycle-ledger.json"), options: .atomic)
+            try? data.write(to: dir.appendingPathComponent("quota-burn-history.json"), options: .atomic)
         }
     }
 
     func persist(_ state: AgentPlaneState, alertSnapshot: PersistedAlertSnapshot) {
-        try? FileManager.default.createDirectory(at: config.logDirectory, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: config.stateDirectory, withIntermediateDirectories: true)
+        let cfg = config
+        try? FileManager.default.createDirectory(at: cfg.logDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: cfg.stateDirectory, withIntermediateDirectories: true)
 
         if let data = try? encoder.encode(alertSnapshot) {
-            try? data.write(to: config.stateDirectory.appendingPathComponent("latest-alert-state.json"), options: .atomic)
+            try? data.write(to: cfg.stateDirectory.appendingPathComponent("latest-alert-state.json"), options: .atomic)
         }
-        writeLatestText(state)
-        appendJSONL(state)
+        writeLatestText(state, config: cfg)
+        appendJSONL(state, config: cfg)
     }
 
-    private func writeLatestText(_ state: AgentPlaneState) {
+    private func formatLoggedIP(_ ip: String?, mask: Bool) -> String {
+        guard let ip, !ip.isEmpty else { return "UNKNOWN" }
+        return mask ? (PrivacyMasker.maskIP(ip) ?? "UNKNOWN") : ip
+    }
+
+    private func writeLatestText(_ state: AgentPlaneState, config: AgentPlaneRuntimeConfig) {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
         let quotaLines = state.dispatchPlan.agentForecasts.map { af -> String in
@@ -81,24 +88,33 @@ final class AgentPlaneStore {
             let winDesc = af.windowForecasts.map {
                 String(format: "%@=%d%%(%.1fCU)", $0.window.label, $0.window.remainingPercentInt, $0.remainingCU)
             }.joined(separator: ",")
-            let m = af.monthlySupply
+            let s = af.supply
+            let sub = s.subscriptionProgress
+            let agent7d = state.dispatchPlan.sevenDayTimeline.reduce(0.0) { $0 + $1.cu(for: snap.agent) }
+            let billingTag = String(
+                format: " billing=%@(time=%d%%,work=%d%%,used=%@/%.1fCU)",
+                sub.billingCycle.periodLabel(),
+                sub.calendarElapsedPercentInt,
+                sub.workHourElapsedPercentInt,
+                TokenBucket.formatCompact(sub.consumedTokens.totalTokens),
+                sub.consumedCU
+            )
             return String(
-                format: "quota_%@: regime=%@ topology=%@ billing=%@ monthly_deliverable=%.1f/%.1fCU(%d%%) monthly_consumed=%.1fCU(%d%%) gates=[%@]",
+                format: "quota_%@: regime=%@ topology=%@ plan=%@%@ reservoir=[%@] seven_day=%.1fCU gates=[%@]",
                 snap.agent.rawValue,
                 af.regime.badgeText,
-                m.topology.shortLabel,
-                m.billingCycle.periodLabel(),
-                m.monthlyDeliverableCU,
-                m.monthlyTotalCU,
-                m.deliverablePercentInt,
-                m.monthlyConsumedCU,
-                m.consumedPercentInt,
+                s.topology.shortLabel,
+                snap.planLabel ?? "-",
+                billingTag,
+                s.reservoirDetailText(),
+                agent7d,
                 winDesc
             )
         }.joined(separator: "\n")
 
         let g = state.glyphSpec
         let p = state.dispatchPlan
+        let empStr = p.empiricalWorkdayDemandCU.map { String(format: "%.2fCU", $0) } ?? "N/A"
         let tokenLines = state.tokenUsage.periods.map { s -> String in
             String(
                 format: "tokens_%@: range=%@ total=%@ cu=%.1f codex=%@ antigravity=%@ dsh=%@ kimi=%@ trae=%@",
@@ -113,23 +129,25 @@ final class AgentPlaneStore {
                 TokenBucket.formatCompact(s.bucket(for: .trae).totalTokens)
             )
         }.joined(separator: "\n")
+
+        let mask = config.maskLoggedIPs
         let text = """
         oh-my-agent-plane status
         time: \(formatter.string(from: state.timestamp))
         menu_glyph: core=\(g.coreShape.rawValue) kimi=\(g.kimiArc.state.rawValue)(\(Int((g.kimiArc.fillFraction*100).rounded()))%) gemini=\(g.geminiArc.state.rawValue)(\(Int((g.geminiArc.fillFraction*100).rounded()))%) chatgpt=\(g.chatGPTArc.state.rawValue)(\(Int((g.chatGPTArc.fillFraction*100).rounded()))%)
-        portfolio_compute: instant_burst=\(String(format: "%.2f", p.portfolioInstantBurstCU))CU monthly_deliverable=\(String(format: "%.1f/%.1f", p.portfolioMonthlyDeliverableCU, p.portfolioMonthlyTotalCU))CU daily_workday_budget=\(String(format: "%.2f", p.dailyWorkdayBudgetCU))CU
+        portfolio_compute: instant_burst=\(String(format: "%.2f", p.portfolioInstantBurstCU))CU seven_day_deliverable=\(String(format: "%.1f", p.portfolioSevenDayDeliverableCU))CU sustainable_supply=\(String(format: "%.2f", p.sustainableDailySupplyCU))CU empirical_demand=\(empStr)
         dispatch_recommendation: \(p.headlineRecommendation)
         \(quotaLines)
         \(tokenLines)
-        public_ip: \(state.publicInfo?.ip ?? "UNKNOWN")
+        public_ip: \(formatLoggedIP(state.publicInfo?.ip, mask: mask))
         public_country: \(state.publicInfo?.country ?? "UNKNOWN")
         public_city: \(state.publicInfo?.city ?? "UNKNOWN")
         public_provider: \(state.publicProvider ?? "UNKNOWN")
-        chatgpt_trace_ip: \(state.chatGPTTrace?.ip ?? "UNKNOWN")
+        chatgpt_trace_ip: \(formatLoggedIP(state.chatGPTTrace?.ip, mask: mask))
         chatgpt_trace_country: \(state.chatGPTTrace?.country ?? "UNKNOWN")
         chatgpt_trace_colo: \(state.chatGPTTrace?.colo ?? "UNKNOWN")
         chatgpt_api_colo: \(state.chatGPTAPIColo ?? "UNKNOWN")
-        gemini_edge_ip: \(state.geminiEdge?.ip ?? "UNKNOWN")
+        gemini_edge_ip: \(formatLoggedIP(state.geminiEdge?.ip, mask: mask))
         gemini_edge_country: \(state.geminiEdge?.country ?? "UNKNOWN")
         gemini_edge_server: \(state.geminiEdge?.edgeServer ?? "UNKNOWN")
         gemini_eligibility: \(state.geminiEdge?.eligibility.badgeText ?? "UNKNOWN")
@@ -140,7 +158,7 @@ final class AgentPlaneStore {
         try? text.write(to: config.logDirectory.appendingPathComponent("latest.txt"), atomically: true, encoding: .utf8)
     }
 
-    private func appendJSONL(_ state: AgentPlaneState) {
+    private func appendJSONL(_ state: AgentPlaneState, config: AgentPlaneRuntimeConfig) {
         var quotaSummary: [String: Any] = [:]
         for af in state.dispatchPlan.agentForecasts {
             let snap = af.snapshot
@@ -148,24 +166,35 @@ final class AgentPlaneStore {
             for w in snap.windows {
                 winMap[w.label] = w.remainingPercentInt
             }
-            quotaSummary[snap.agent.rawValue] = [
+            let sub = af.supply.subscriptionProgress
+            let entry: [String: Any] = [
                 "status": snap.status.statusText,
                 "plan": snap.planLabel ?? "",
                 "regime": af.regime.rawValue,
-                "topology": af.monthlySupply.topology.rawValue,
-                "billing_cycle": af.monthlySupply.billingCycle.periodLabel(),
-                "monthly_deliverable_pct": af.monthlySupply.deliverablePercentInt,
-                "monthly_consumed_pct": af.monthlySupply.consumedPercentInt,
+                "topology": af.supply.topology.rawValue,
+                "reservoir": af.supply.reservoirDetailText(),
+                "billing_cycle": sub.billingCycle.periodLabel(),
+                "billing_elapsed_pct": sub.calendarElapsedPercentInt,
+                "billing_work_elapsed_pct": sub.workHourElapsedPercentInt,
+                "billing_consumed_tokens": sub.consumedTokens.totalTokens,
+                "billing_consumed_cu": (sub.consumedCU * 10.0).rounded() / 10.0,
+                "seven_day_deliverable_cu": state.dispatchPlan.sevenDayTimeline.reduce(0.0) { $0 + $1.cu(for: snap.agent) },
                 "gates": winMap,
             ]
+            quotaSummary[snap.agent.rawValue] = entry
         }
+
+        let loggedPubIP: String = {
+            guard let raw = state.publicInfo?.ip, !raw.isEmpty else { return "" }
+            return config.maskLoggedIPs ? (PrivacyMasker.maskIP(raw) ?? "") : raw
+        }()
 
         let record: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: state.timestamp),
             "glyph_core": state.glyphSpec.coreShape.rawValue,
             "recommended_agent": state.dispatchPlan.recommendedPrimary?.rawValue ?? "",
             "headline": state.dispatchPlan.headlineRecommendation,
-            "public_ip": state.publicInfo?.ip ?? "",
+            "public_ip": loggedPubIP,
             "public_country": state.publicInfo?.country ?? "",
             "chatgpt_country": state.chatGPTTrace?.country ?? "",
             "chatgpt_colo": state.chatGPTTrace?.colo ?? "",
@@ -182,9 +211,19 @@ final class AgentPlaneStore {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
         if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: Data((json + "\n").utf8))
+            try? handle.close()
+        }
+
+        // Bounded JSONL retention: when file grows past 2 MB, retain latest 1,000 entries atomically
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value,
+           size > 2_097_152,
+           let content = try? String(contentsOf: url, encoding: .utf8)
+        {
+            let tailLines = content.split(whereSeparator: \.isNewline).suffix(1000)
+            let compacted = tailLines.joined(separator: "\n") + "\n"
+            try? compacted.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -216,8 +255,11 @@ struct LaunchAtLoginManager {
 
     private func install() {
         guard let executableURL = Bundle.main.executableURL else { return }
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
         let directory = plistURL.deletingLastPathComponent()
+        let logDir = homeURL.appendingPathComponent("Library/Logs/oh-my-agent-plane")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
 
         for oldLabel in legacyLabels {
             let oldPlist = directory.appendingPathComponent("\(oldLabel).plist")
@@ -227,7 +269,7 @@ struct LaunchAtLoginManager {
             }
         }
 
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = homeURL.path
         let plist: [String: Any] = [
             "Label": label,
             "ProgramArguments": [executableURL.path],
@@ -236,8 +278,8 @@ struct LaunchAtLoginManager {
                 "PATH": "\(home)/.local/bin:\(home)/.kimi-code/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             ],
             "RunAtLoad": true,
-            "StandardOutPath": "/tmp/oh-my-agent-plane.out",
-            "StandardErrorPath": "/tmp/oh-my-agent-plane.err",
+            "StandardOutPath": logDir.appendingPathComponent("daemon.out").path,
+            "StandardErrorPath": logDir.appendingPathComponent("daemon.err").path,
         ]
 
         guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
@@ -273,15 +315,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var viewModel: PlaneViewModel!
+    private var preferencesController: PreferencesWindowController?
     private var refreshTimer: Timer?
+    private var refreshGeneration: UInt64 = 0
 
-    private let config = AgentPlaneRuntimeConfig.load()
+    private var config = AgentPlaneRuntimeConfig.load()
     private lazy var store = AgentPlaneStore(config: config)
     private lazy var notificationDelegate = NotificationDelegate(openURL: config.notificationOpenURL)
     private let launchAtLoginManager = LaunchAtLoginManager()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installStandardMainMenu()
+
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = notificationDelegate
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -292,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             launchAtLogin: launchAtLoginManager.isEnabled
         )
         viewModel.onRefresh = { [weak self] in self?.refreshNow() }
+        viewModel.onOpenSettings = { [weak self] in self?.openSettings() }
         viewModel.onOpenTrace = { [weak self] in self?.openTrace() }
         viewModel.onOpenLogs = { [weak self] in self?.openLogs() }
         viewModel.onToggleLaunchAtLogin = { [weak self] in self?.toggleLaunchAtLogin() }
@@ -314,9 +361,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         refreshNow()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: config.refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshNow() }
-        }
+        schedulePollingTimer(interval: config.refreshInterval)
+
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -329,10 +375,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Installs App + Edit responder-chain menus so `Cmd+C / V / X / A / Z / W / , / Q` work inside Preferences `TextField`s in `.accessory` mode.
+    private func installStandardMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let prefsItem = NSMenuItem(title: "偏好设置...", action: #selector(openSettings), keyEquivalent: ",")
+        prefsItem.target = self
+        appMenu.addItem(prefsItem)
+        appMenu.addItem(NSMenuItem(title: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "退出 oh-my-agent-plane", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redo)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func schedulePollingTimer(interval: TimeInterval) {
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: max(30, interval), repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshNow() }
+        }
+    }
+
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             let quickMenu = NSMenu()
             quickMenu.addItem(withTitle: "立即刷新", action: #selector(refreshNowFromMenu), keyEquivalent: "r").target = self
+            quickMenu.addItem(withTitle: "偏好设置...", action: #selector(openSettings), keyEquivalent: ",").target = self
             quickMenu.addItem(withTitle: "打开日志目录", action: #selector(openLogs), keyEquivalent: "l").target = self
             quickMenu.addItem(.separator())
             quickMenu.addItem(withTitle: "退出 oh-my-agent-plane", action: #selector(quit), keyEquivalent: "q").target = self
@@ -359,6 +447,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshNow()
     }
 
+    @objc func openSettings() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        if preferencesController == nil {
+            let pvm = PreferencesViewModel(
+                configProvider: { [weak self] in self?.config ?? AgentPlaneRuntimeConfig.load() },
+                stateProvider: { [weak self] in self?.viewModel.state ?? AgentPlaneState() },
+                onSaveAndApply: { [weak self] updatedConfig in
+                    self?.applyUpdatedConfig(updatedConfig)
+                }
+            )
+            preferencesController = PreferencesWindowController(viewModel: pvm)
+        }
+        preferencesController?.show()
+    }
+
+    private func applyUpdatedConfig(_ newConfig: AgentPlaneRuntimeConfig) {
+        let oldConfig = self.config
+        self.config = newConfig
+        self.store.config = newConfig
+        self.notificationDelegate.openURL = newConfig.notificationOpenURL
+        self.viewModel.expectedCountries = newConfig.expectedCountries
+
+        if abs(newConfig.refreshInterval - oldConfig.refreshInterval) > 0.5 {
+            schedulePollingTimer(interval: newConfig.refreshInterval)
+        }
+
+        // 1. Instant (<2ms) pure in-memory recompute so status bar glyph, cards, and 7-day timeline update immediately
+        let recomputed = AgentPlaneEngine.recompute(state: viewModel.state, config: newConfig)
+        viewModel.state = recomputed
+        statusItem.button?.image = MenuBarGlyphRenderer.render(recomputed.glyphSpec)
+        statusItem.button?.toolTip = recomputed.dispatchPlan.headlineRecommendation
+
+        let currentAlert = buildAlertSnapshot(from: recomputed)
+        let storeRef = self.store
+        Task.detached(priority: .utility) {
+            storeRef.persist(recomputed, alertSnapshot: currentAlert)
+        }
+
+        // 2. Only spawn CLI/network collectors if enabled providers, window filters, or local paths changed
+        if newConfig.requiresCollectorReload(comparedTo: oldConfig) {
+            refreshNow(forceReload: true)
+        }
+    }
+
     @objc func openTrace() {
         NSWorkspace.shared.open(config.notificationOpenURL)
     }
@@ -377,63 +511,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    private func refreshNow() {
-        guard !viewModel.isRefreshing else { return }
+    private func buildAlertSnapshot(from state: AgentPlaneState) -> PersistedAlertSnapshot {
+        let currentEgress = EgressSnapshot(
+            publicCountry: state.publicInfo?.country,
+            traceCountry: state.chatGPTTrace?.country,
+            geminiCountry: state.geminiEdge?.country,
+            geminiLocationBlocked: state.geminiEdge?.eligibility.isBlocked
+        )
+        let currentRiskyKeys = Set(
+            state.dispatchPlan.agentForecasts
+                .flatMap(\.windowForecasts)
+                .filter { $0.riskLevel >= .danger }
+                .map { "\($0.agent.rawValue):\($0.window.id):\($0.riskLevel.rawValue)" }
+        )
+        return PersistedAlertSnapshot(egress: currentEgress, riskyWindowKeys: currentRiskyKeys)
+    }
+
+    private func refreshNow(forceReload: Bool = false) {
+        if viewModel.isRefreshing && !forceReload { return }
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        let activeConfig = self.config
+        let storeRef = self.store
         viewModel.isRefreshing = true
 
         Task {
-            let previous = store.previousAlertSnapshot()
-            let priorHistory = store.loadBurnHistory()
-            let priorCycles = store.loadMonthlyCycleLedger()
+            let (previous, priorBurnPoints) = await Task.detached(priority: .utility) {
+                (storeRef.previousAlertSnapshot(), storeRef.loadBurnHistory())
+            }.value
 
-            var rawState = await AgentPlaneCollector.collectAll(config: config)
-            let (enrichedQuotas, updatedHistory, updatedCycles) = QuotaHistoryTracker.enrichAndRecord(
-                snapshots: rawState.quotas,
-                priorPoints: priorHistory,
-                priorCycles: priorCycles,
-                now: rawState.timestamp
-            )
-            store.saveBurnHistory(updatedHistory)
-            store.saveMonthlyCycleLedger(updatedCycles)
-
-            rawState.quotas = enrichedQuotas
-            rawState.dispatchPlan = ForecastEngine.evaluate(
-                snapshots: enrichedQuotas,
-                schedule: config.workSchedule,
-                policy: config.forecastPolicy,
-                billingConfig: config.billingConfig,
-                computeProfile: config.computeProfile,
-                now: rawState.timestamp
-            )
-            rawState.glyphSpec = MenuBarGlyphBuilder.build(
-                publicCountry: rawState.publicInfo?.country,
-                chatGPTCountry: rawState.chatGPTTrace?.country,
-                geminiEdge: rawState.geminiEdge,
-                expectedCountries: config.expectedCountries,
-                plan: rawState.dispatchPlan
+            let (newState, updatedBurnPoints) = await AgentPlaneCollector.collectAndEvaluate(
+                config: activeConfig,
+                priorBurnPoints: priorBurnPoints
             )
 
-            let currentEgress = EgressSnapshot(
-                publicCountry: rawState.publicInfo?.country,
-                traceCountry: rawState.chatGPTTrace?.country,
-                geminiCountry: rawState.geminiEdge?.country,
-                geminiLocationBlocked: rawState.geminiEdge?.eligibility.isBlocked
-            )
-            let currentRiskyKeys = Set(
-                rawState.dispatchPlan.agentForecasts
-                    .flatMap(\.windowForecasts)
-                    .filter { $0.riskLevel >= .danger }
-                    .map { "\($0.agent.rawValue):\($0.window.id):\($0.riskLevel.rawValue)" }
-            )
-            let currentAlert = PersistedAlertSnapshot(egress: currentEgress, riskyWindowKeys: currentRiskyKeys)
+            guard gen == self.refreshGeneration else { return }
 
-            store.persist(rawState, alertSnapshot: currentAlert)
-            viewModel.state = rawState
-            viewModel.isRefreshing = false
-            statusItem.button?.image = MenuBarGlyphRenderer.render(rawState.glyphSpec)
-            statusItem.button?.toolTip = rawState.dispatchPlan.headlineRecommendation
+            // Re-apply latest runtime config in case user saved settings while async collection was in flight
+            let finalState = (self.config == activeConfig)
+                ? newState
+                : AgentPlaneEngine.recompute(state: newState, config: self.config, now: newState.timestamp)
+            let currentAlert = self.buildAlertSnapshot(from: finalState)
 
-            sendNotificationsIfNeeded(previous: previous, currentAlert: currentAlert, state: rawState)
+            self.viewModel.state = finalState
+            self.viewModel.isRefreshing = false
+            self.statusItem.button?.image = MenuBarGlyphRenderer.render(finalState.glyphSpec)
+            self.statusItem.button?.toolTip = finalState.dispatchPlan.headlineRecommendation
+            self.sendNotificationsIfNeeded(previous: previous, currentAlert: currentAlert, state: finalState)
+
+            Task.detached(priority: .utility) {
+                storeRef.saveBurnHistory(updatedBurnPoints)
+                storeRef.persist(finalState, alertSnapshot: currentAlert)
+            }
         }
     }
 
@@ -442,26 +571,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentAlert: PersistedAlertSnapshot,
         state: AgentPlaneState
     ) {
+        var sentEgressUnexpected = false
         if config.notifyOnUnexpected {
-            if let chatCountry = state.chatGPTTrace?.country,
-               !EgressAlertPolicy.isCountryExpected(chatCountry, expectedCountries: config.expectedCountries)
-            {
-                notify(title: "ChatGPT 出口偏离预期", body: "loc=\(chatCountry), colo=\(state.chatGPTTrace?.colo ?? "UNKNOWN")")
-                return
-            }
-            if let gemCountry = state.geminiEdge?.country,
-               !EgressAlertPolicy.isCountryExpected(gemCountry, expectedCountries: config.expectedCountries)
-            {
-                notify(title: "Gemini 出口偏离预期", body: "loc=\(gemCountry)")
-                return
-            }
-            if state.geminiEdge?.eligibility.isBlocked == true && previous?.egress.geminiLocationBlocked != true {
+            if EgressAlertPolicy.shouldNotifyUnexpectedTransition(
+                previousCountry: previous?.egress.traceCountry,
+                currentCountry: state.chatGPTTrace?.country,
+                expectedCountries: config.expectedCountries
+            ) {
+                notify(title: "ChatGPT 出口偏离预期", body: "loc=\(state.chatGPTTrace?.country ?? "?"), colo=\(state.chatGPTTrace?.colo ?? "UNKNOWN")")
+                sentEgressUnexpected = true
+            } else if EgressAlertPolicy.shouldNotifyUnexpectedTransition(
+                previousCountry: previous?.egress.geminiCountry,
+                currentCountry: state.geminiEdge?.country,
+                expectedCountries: config.expectedCountries
+            ) {
+                notify(title: "Gemini 出口偏离预期", body: "loc=\(state.geminiEdge?.country ?? "?")")
+                sentEgressUnexpected = true
+            } else if state.geminiEdge?.eligibility.isBlocked == true && previous?.egress.geminiLocationBlocked != true {
                 notify(title: "Gemini 出口地区受限", body: state.dispatchPlan.headlineRecommendation)
-                return
+                sentEgressUnexpected = true
             }
         }
 
-        if config.notifyOnChange,
+        if !sentEgressUnexpected,
+           config.notifyOnChange,
            EgressAlertPolicy.shouldNotifyCountryChange(previous: previous?.egress, current: currentAlert.egress)
         {
             notify(
@@ -470,6 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
+        // Never skip quota-wall notifications when an egress alert fired on the same cycle
         if config.notifyOnQuotaRisk {
             let newlyEnteredRisks = currentAlert.riskyWindowKeys.subtracting(previous?.riskyWindowKeys ?? [])
             if !newlyEnteredRisks.isEmpty {
@@ -490,11 +624,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
-    private let openURL: URL
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _openURL: URL
+
+    var openURL: URL {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _openURL
+        }
+        set {
+            lock.lock()
+            _openURL = newValue
+            lock.unlock()
+        }
+    }
 
     init(openURL: URL) {
-        self.openURL = openURL
+        self._openURL = openURL
         super.init()
     }
 
@@ -522,44 +670,19 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
 @MainActor
 private func renderSanitizedPreviewAndExit(
     outputPath: String,
-    expandTokenTrend: Bool = false,
     scrollEarliestHistory: Bool = false
 ) {
     let config = AgentPlaneRuntimeConfig.load()
     let store = AgentPlaneStore(config: config)
 
     Task { @MainActor in
-        let priorHistory = store.loadBurnHistory()
-        let priorCycles = store.loadMonthlyCycleLedger()
-        var state = await AgentPlaneCollector.collectAll(config: config)
-        let (enriched, _, _) = QuotaHistoryTracker.enrichAndRecord(
-            snapshots: state.quotas,
-            priorPoints: priorHistory,
-            priorCycles: priorCycles,
-            now: state.timestamp
-        )
-        state.quotas = enriched
-        state.dispatchPlan = ForecastEngine.evaluate(
-            snapshots: enriched,
-            schedule: config.workSchedule,
-            policy: config.forecastPolicy,
-            billingConfig: config.billingConfig,
-            computeProfile: config.computeProfile,
-            now: state.timestamp
-        )
-        state.glyphSpec = MenuBarGlyphBuilder.build(
-            publicCountry: state.publicInfo?.country,
-            chatGPTCountry: state.chatGPTTrace?.country,
-            geminiEdge: state.geminiEdge,
-            expectedCountries: config.expectedCountries,
-            plan: state.dispatchPlan
-        )
+        let priorBurn = store.loadBurnHistory()
+        var (state, _) = await AgentPlaneCollector.collectAndEvaluate(config: config, priorBurnPoints: priorBurn)
 
-        // Explicitly mask public IPs in public README preview screenshots
-        let maskedIP = "***.***.***.**"
+        // Mask public IPs (both IPv4 & IPv6) in public README preview screenshots
         if let pub = state.publicInfo {
             state.publicInfo = IPInfo(
-                ip: maskedIP,
+                ip: PrivacyMasker.maskIP(pub.ip) ?? PrivacyMasker.maskedIPv4,
                 city: pub.city,
                 region: pub.region,
                 country: pub.country,
@@ -570,12 +693,12 @@ private func renderSanitizedPreviewAndExit(
         }
         if let tr = state.chatGPTTrace {
             var vals = tr.values
-            vals["ip"] = maskedIP
+            vals["ip"] = PrivacyMasker.maskIP(tr.ip) ?? PrivacyMasker.maskedIPv4
             state.chatGPTTrace = ChatGPTTrace(values: vals)
         }
         if let gem = state.geminiEdge {
             state.geminiEdge = GeminiEdgeTrace(
-                ip: maskedIP,
+                ip: PrivacyMasker.maskIP(gem.ip) ?? PrivacyMasker.maskedIPv4,
                 country: gem.country,
                 locale: gem.locale,
                 edgeServer: gem.edgeServer,
@@ -586,12 +709,10 @@ private func renderSanitizedPreviewAndExit(
 
         let vm = PlaneViewModel(expectedCountries: config.expectedCountries, launchAtLogin: true)
         vm.state = state
-        vm.forceShowTokenTrendPreview = expandTokenTrend
         vm.previewScrollToEarliestHistory = scrollEarliestHistory
         let glyphImg = MenuBarGlyphRenderer.render(state.glyphSpec)
 
         let showcase = VStack(spacing: 8) {
-            // Mock macOS top menu bar strip highlighting the single geometric icon
             HStack(spacing: 14) {
                 Text("oh-my-agent-plane")
                     .font(.system(size: 11.5, weight: .semibold))
@@ -641,19 +762,96 @@ private func renderSanitizedPreviewAndExit(
     }
 }
 
+@MainActor
+private func renderSettingsPreviewAndExit(outputPath: String, tabRaw: Int) {
+    let config = AgentPlaneRuntimeConfig.load()
+    let tab = PreferencesTab(rawValue: tabRaw) ?? .subscriptions
+    // Sanitize home directory in preview so rendered paths always display portable `$HOME/...`
+    var previewDraft = PlaneConfigStore.editableSettings(from: config)
+    let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+    previewDraft.kimiBinPath = PlaneConfigParser.collapseHomePath(previewDraft.kimiBinPath, homeDirectory: homePath)
+    previewDraft.codexBinPath = PlaneConfigParser.collapseHomePath(previewDraft.codexBinPath, homeDirectory: homePath)
+    previewDraft.agyBinPath = PlaneConfigParser.collapseHomePath(previewDraft.agyBinPath, homeDirectory: homePath)
+
+    let pvm = PreferencesViewModel(
+        initialTab: tab,
+        configProvider: { config },
+        stateProvider: { AgentPlaneState() }
+    )
+    pvm.draft = previewDraft
+
+    let rootView = PreferencesView(model: pvm)
+        .environment(\.colorScheme, .light)
+
+    let winSize = NSSize(width: 660, height: 560)
+    let hosting = NSHostingView(rootView: rootView)
+    hosting.frame = NSRect(origin: .zero, size: winSize)
+    hosting.appearance = NSAppearance(named: .aqua)
+
+    let offscreenWin = NSWindow(
+        contentRect: NSRect(x: -16000, y: -16000, width: winSize.width, height: winSize.height),
+        styleMask: [.titled, .closable, .miniaturizable],
+        backing: .buffered,
+        defer: false
+    )
+    offscreenWin.appearance = NSAppearance(named: .aqua)
+    offscreenWin.title = "oh-my-agent-plane 偏好设置"
+    offscreenWin.contentView = hosting
+    offscreenWin.orderBack(nil)
+    hosting.layoutSubtreeIfNeeded()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    hosting.layoutSubtreeIfNeeded()
+
+    let pixelW = Int(winSize.width * 2)
+    let pixelH = Int(winSize.height * 2)
+    if let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pixelW,
+        pixelsHigh: pixelH,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .calibratedRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) {
+        rep.size = winSize
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            print("Rendered settings preview PNG to \(outputPath)")
+        }
+    }
+    offscreenWin.orderOut(nil)
+    NSApp.terminate(nil)
+}
+
 let args = CommandLine.arguments
 if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
     let outPath = args[idx + 1]
-    let expandTrend = args.contains("--hover-token-trend")
     let scrollEarliest = args.contains("--scroll-token-start")
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
         renderSanitizedPreviewAndExit(
             outputPath: outPath,
-            expandTokenTrend: expandTrend,
             scrollEarliestHistory: scrollEarliest
         )
+    }
+    app.run()
+} else if let idx = args.firstIndex(of: "--render-settings-preview"), idx + 1 < args.count {
+    let outPath = args[idx + 1]
+    let tabVal: Int = {
+        if let tIdx = args.firstIndex(of: "--tab"), tIdx + 1 < args.count, let v = Int(args[tIdx + 1]) {
+            return v
+        }
+        return 0
+    }()
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+        renderSettingsPreviewAndExit(outputPath: outPath, tabRaw: tabVal)
     }
     app.run()
 } else {

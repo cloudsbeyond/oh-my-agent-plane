@@ -1,7 +1,7 @@
 # oh-my-agent-plane
 
 `oh-my-agent-plane` is a local-first, zero-secret macOS status bar control plane that unifies:
-1. **Multi-subscription compute supply & monthly billing cycles** (**Kimi**, **ChatGPT / Codex**, **Gemini / Antigravity**),
+1. **Multi-subscription compute supply & native rate-limit gates** (**Kimi**, **ChatGPT / Codex**, **Gemini / Antigravity**),
 2. **Workday/work-hour weighted `CU` orchestration & 7-day refill forecasting**,
 3. **7-agent rolling & permanently retained historical token consumption ledger** (**Codex**, **Antigravity**, **DSH**, **Kimi Code**, **Trae**, **Trae CN**, **DoubaoWork**), and
 4. **Multi-edge egress & regional eligibility monitoring** (**Public**, **ChatGPT Edge**, **Gemini Edge**).
@@ -14,28 +14,28 @@
 
 Real multi-subscription snapshot calibrated offline (`1 CU = 10M Weighted Tokens = 1.0×uncached_input + 0.1×cache_read + 4.0×output`, sensitive IPs masked as `***.***.***.**`):
 
-| Agent | Subscription Tier | Supply Topology | `5h` Burst Valve | `7d` Weekly Reservoir | Monthly Deliverable Ceiling | Fleet Share |
+| Agent | Subscription Tier | Supply Topology | `5h` Burst Valve | `7d` Weekly Limit | Monthly Limit | Normalized Fleet Share |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Gemini** | `Ultra 5x` | `5h阀 + 7d池 · 月订` | `1.5 CU` | `6.7 CU` | `~29.7 CU` | `~53%` |
-| **ChatGPT** | `Pro Lite` | `7d单池 · 月订` | — | `4.1 CU` | `~18.2 CU` | `~32%` |
-| **Kimi** | `Kimi Code` | `5h阀 + 7d池 · 月订` | `0.7 CU` | `2.2 CU` | `8.5 CU` | `~15%` |
+| **ChatGPT** | `Pro Lite` | `7d周限` | — (5h sprint ~`5.9 CU`) | `29.5 CU` | — | `~70%` |
+| **Gemini** | `Ultra 5x` | `5h阀 + 7d周限` | `2.0 CU` | `11.1 CU` | — | `~26%` |
+| **Kimi** | `Moderato` | `Code 5h阀 + 共享月限` | `0.5 CU` (Code only) | — | `6.0 CU` (APP+Code) | `~4%` |
 
 Sample local status log (`~/Library/Logs/oh-my-agent-plane/latest.txt`, IPs masked):
 
 ```text
 oh-my-agent-plane status
-time: 2026-12-25 22:34:35 +0800
-menu_glyph: core=circleHealthy kimi=abundant(100%) gemini=throttled(42%) chatgpt=exhausted(0%)
-portfolio_compute: instant_burst=1.40CU monthly_deliverable=46.1/56.3CU daily_workday_budget=2.18CU
-dispatch_recommendation: 主力 Kimi（即刻0.7CU / 月余5.5CU），辅配 Gemini（即刻0.7CU）；ChatGPT 周池断供(月余15.6CU待重置回血)，Gemini(供不应求)
-quota_kimi: regime=供需均衡 topology=5h阀+7d池·月订 billing=12/15→01/15 monthly_deliverable=5.5/8.5CU(64%) monthly_consumed=0.0CU(0%) gates=[5h=100%(0.7CU),周=100%(2.2CU)]
-quota_chatgpt: regime=断供冷却 topology=7d单池·月订 billing=12/23→01/23 monthly_deliverable=15.6/18.2CU(86%) monthly_consumed=2.5CU(14%) gates=[周=0%(0.0CU)]
-quota_gemini: regime=供不应求 topology=5h阀+7d池·月订 billing=12/24→01/24 monthly_deliverable=25.0/29.7CU(84%) monthly_consumed=4.7CU(16%) gates=[5h=47%(0.7CU),周=42%(2.8CU)]
-tokens_today: range=12/25 total=269M cu=4.8 codex=0 antigravity=269M dsh=0 kimi=95.8K trae=0
-tokens_yesterday: range=12/24 total=108M cu=2.1 codex=0 antigravity=107M dsh=0 kimi=554K trae=0
-tokens_rolling7d: range=12/19→12/25 total=3.12B cu=38.3 codex=2.58B antigravity=454M dsh=273K kimi=86.2M trae=0
-tokens_rolling30d: range=11/26→12/25 total=16.5B cu=279.2 codex=15.0B antigravity=1.40B dsh=29.7M kimi=86.2M trae=0
-tokens_allTime: range=05/20→12/25 total=19.0B cu=324.0 codex=16.9B antigravity=1.40B dsh=496M kimi=86.2M trae=66.1M
+time: 2026-12-29 13:33:27 +0800
+menu_glyph: core=circleHealthy kimi=throttled(38%) gemini=balanced(33%) chatgpt=abundant(95%)
+portfolio_compute: instant_burst=7.00CU seven_day_deliverable=42.1CU sustainable_supply=8.20CU empirical_demand=11.72CU
+dispatch_recommendation: 主力 ChatGPT（周余27.7CU），辅配 Gemini（即刻0.7CU）；Kimi(供不应求)
+quota_kimi: regime=供不应求 topology=5h阀+月限额 plan=Moderato billing=12/14→01/14(time=48%,work=47%,used=121M/1.8CU) reservoir=[月限额余 2.3/6.0 CU] seven_day=0.9CU gates=[5h=100%(0.5CU),月=38%(2.3CU)]
+quota_chatgpt: regime=供需均衡 topology=7d周限 plan=Pro Lite billing=12/23→01/23(time=21%,work=19%,used=920M/10.6CU) reservoir=[周限额余 27.7/29.2 CU] seven_day=26.1CU gates=[周=95%(27.7CU)]
+quota_gemini: regime=供需均衡 topology=5h阀+7d周限 plan=Ultra 5x billing=12/24→01/24(time=18%,work=16%,used=584M/11.1CU) reservoir=[周限额余 9.2/11.1 CU] seven_day=15.1CU gates=[5h=33%(0.7CU),周=83%(9.2CU)]
+tokens_today: range=12/29 total=214M cu=3.2 codex=118M antigravity=96.3M dsh=0 kimi=0 trae=0
+tokens_yesterday: range=12/28 total=874M cu=11.2 codex=755M antigravity=84.0M dsh=0 kimi=35.0M trae=0
+tokens_rolling7d: range=12/23→12/29 total=1.63B cu=23.6 codex=920M antigravity=585M dsh=0 kimi=121M trae=0
+tokens_rolling30d: range=11/30→12/29 total=25.8B cu=475.7 codex=24.2B antigravity=1.53B dsh=28.1M kimi=121M trae=0
+tokens_allTime: range=05/20→12/29 total=28.8B cu=531.6 codex=26.5B antigravity=1.61B dsh=496M kimi=121M trae=66.1M
 public_ip: ***.***.***.**
 public_country: JP
 public_city: Tokyo
@@ -52,9 +52,9 @@ gemini_eligibility: 可用
 
 ## Control Plane Deck Architecture
 
-1. **Multi-Agent Supply Gates & Monthly Billing Cycles**
+1. **Multi-Agent Supply Gates & Native Horizons**
    - **Zero-secret CLI/RPC delegation**: queries local agent CLIs directly (`kimi web` ephemeral loopback `/api/v1/oauth/usage`, `codex app-server` stdio JSON-RPC `account/rateLimits/read`, and `agy usage` + non-secret `quota_cycles_v1.json` / `token_usage_archive_v2.json`) without ever touching local `auth.json`, `credentials/*.json`, or Keychain secrets.
-   - **Heterogeneous supply topology + monthly billing cycle synthesis**: renders each provider's actual native rate-limit gates (`5h` burst flow valve, `7d` weekly reservoir, or hard monthly cap—never fabricating fake windows) paired with a unified **Monthly Billing Cycle Bar** (`月账期 MM/dd→MM/dd`, deliverable remaining `CU` & `%`, settled consumption `%`, and remaining effective work-hours).
+   - **Heterogeneous native-gate modeling + factual monthly progress**: renders only each subscription's actual native rate-limit gates (`ChatGPT Pro Lite`: `7d` weekly limit; `Gemini Ultra 5x`: `5h` burst valve + `7d` weekly limit; `Kimi Moderato`: `Code 5h阀` 0.5 CU + `共享月限` 6.0 CU shared with `Kimi APP` — configurable per plan via `*_QUOTA_WINDOWS` and `compute-capacity.json` without fabricating missing limits), paired with a bottom **Monthly Subscription Progress Bar** tracking actual elapsed calendar/work-hour progress and in-cycle local Token/`CU` consumption.
 2. **Supply-Demand Forecast & 7-Day `CU` Orchestration**
    - **Workday & work-hour weighted budget**: weights active work windows (default Mon–Fri `09:30-12:30, 14:00-19:00, 20:30-23:00`) higher than off-hours and weekends.
    - **Interactive visual planner**: combines an **Instant Parallel Burst Bar** with a **7-Day Stacked Supply vs. Workday Demand & `↻` Refill Timeline**; hovering or clicking any segment/day inspects exact per-agent `CU`, surplus/deficit, and reset times.
@@ -95,7 +95,11 @@ Or specify a custom refresh interval in seconds (minimum `30`, default `300`):
 
 `install.sh` builds and ad-hoc signs `OhMyAgentPlane.app` into `~/Applications/OhMyAgentPlane.app`, migrates compatible settings from legacy `openai-egress-monitor.conf` if present, removes legacy `EgressMonitor.app` LaunchAgents/processes, and starts `com.local.oh-my-agent-plane`.
 
-## Configuration (Config-Only, No UI Settings)
+## Configuration (Native Preferences UI + Lossless `.conf` / `.json` Files)
+
+Click **`设置`** in the popover footer (or right-click the menu bar icon -> **`偏好设置...` `⌘,`**) to open the standalone 4-tab macOS Preferences window (**`订阅与账期` / `算力标定 (CU)` / `作息与预警` / `出口与系统`**):
+- Changes apply immediately via **live hot-reload** (`<2ms` in-memory forecast/glyph recompute for schedule, anchor, calibration, threshold, and `CU` edits; background collector reload when CLI/probe endpoints change).
+- Saving from the UI writes losslessly back to `oh-my-agent-plane.conf` (preserving comments and collapsing personal paths to `$HOME/...`) and `compute-capacity.json`.
 
 Runtime configuration and persistent non-secret state live under:
 
@@ -110,7 +114,8 @@ Runtime configuration and persistent non-secret state live under:
 Key settings in `oh-my-agent-plane.conf` (see `config/oh-my-agent-plane.conf` for defaults):
 
 - `EXPECTED_LOCS="JP SG"` — acceptable egress countries for ChatGPT and Gemini edges
-- `KIMI_BILLING_ANCHOR_DAY="15"`, `CHATGPT_BILLING_ANCHOR_DAY="0"`, `GEMINI_BILLING_ANCHOR_DAY="0"` — per-subscription monthly billing anchor days (`1..31` fixed day of month, or `0` for automatic local inference)
+- `KIMI_QUOTA_WINDOWS="5h,monthly"`, `CHATGPT_QUOTA_WINDOWS="auto"`, `GEMINI_QUOTA_WINDOWS="auto"` — per-provider active quota window policy (`auto`, or comma/space-separated subset of `5h`, `day`, `weekly`, `monthly`)
+- `KIMI_BILLING_ANCHOR_DAY="0"`, `CHATGPT_BILLING_ANCHOR_DAY="0"`, `GEMINI_BILLING_ANCHOR_DAY="0"` — fallback renewal day of month (`1..31`, or `0` to auto-infer) used only when a plan's active windows include `monthly` and upstream omits `reset_at`
 - `KIMI_HOME`, `CODEX_HOME`, `GEMINI_AGY_HOME`, `DSH_HOME`, `TRAE_HOME`, `TRAE_CN_HOME`, `DOUBAOWORK_HOME` — local data directories for 7-agent non-secret usage discovery
 - `COMPUTE_CAPACITY_FILE` — offline-calibrated Normalized Compute Unit (`1 CU = 10M Weighted Tokens`) profile; re-calibrate anytime via `python3 scripts/calibrate_compute_units.py --also-install`
 - `WORKDAYS="1 2 3 4 5"` & `WORK_HOURS="09:30-12:30,14:00-19:00,20:30-23:00"` — active work schedule
@@ -132,10 +137,11 @@ swift build -c release
 .build/release/AgentPlaneCoreCheck --live
 ```
 
-Render an IP-masked Retina preview snapshot:
+Render IP-masked Retina preview snapshots (main popover & standalone settings window):
 
 ```sh
 .build/release/OhMyAgentPlane --render-preview Resources/Preview.png
+.build/release/OhMyAgentPlane --render-settings-preview Resources/SettingsPreview.png --tab 0
 ```
 
 Uninstall:

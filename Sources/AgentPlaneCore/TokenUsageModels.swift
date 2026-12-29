@@ -293,6 +293,37 @@ public struct TokenUsageReport: Codable, Equatable, Sendable {
         }
         return "\(first.dateLabel)→\(last.dateLabel)"
     }
+
+    /// Instantaneously updates `DailyTokenPoint.isWorkday` flags when `WORKDAYS` changes without re-scanning session files.
+    public func recomputingWorkdays(_ workdays: Set<Int>, timeZone: TimeZone) -> TokenUsageReport {
+        guard !dailyTrend.isEmpty else { return self }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let updatedTrend = dailyTrend.map { pt -> DailyTokenPoint in
+            let wk = cal.component(.weekday, from: pt.date)
+            let isoWk = (wk == 1) ? 7 : (wk - 1)
+            var typed: [TokenClientKind: TokenBucket] = [:]
+            for c in TokenClientKind.allCases {
+                let b = pt.bucket(for: c)
+                if !b.isEmpty { typed[c] = b }
+            }
+            return DailyTokenPoint(
+                id: pt.id,
+                date: pt.date,
+                dateLabel: pt.dateLabel,
+                yearMonthLabel: pt.yearMonthLabel,
+                isFirstOfMonth: pt.isFirstOfMonth,
+                weekdayLabel: pt.weekdayLabel,
+                isWorkday: workdays.contains(isoWk),
+                byClient: typed
+            )
+        }
+        var typedAvail: [TokenClientKind: ClientTelemetryAvailability] = [:]
+        for c in TokenClientKind.allCases {
+            typedAvail[c] = availability(for: c)
+        }
+        return TokenUsageReport(periods: periods, dailyTrend: updatedTrend, clientAvailability: typedAvail)
+    }
 }
 
 // MARK: - Incremental Per-File Cache & Permanent Daily Historical Ledger
@@ -311,20 +342,27 @@ public struct CachedSessionTokenEntry: Codable, Equatable, Sendable {
 
 public struct TokenUsageFileCache: Codable, Equatable, Sendable {
     public let schemaVersion: Int
+    public let timeZoneIdentifier: String
     /// Keyed by relative identifier (`codex:sessions/...`, `dsh:sessions/...`, etc.) — never stores personal home paths.
     public var entries: [String: CachedSessionTokenEntry]
 
-    public init(schemaVersion: Int = 2, entries: [String: CachedSessionTokenEntry] = [:]) {
+    public init(
+        schemaVersion: Int = 3,
+        timeZoneIdentifier: String = TimeZone.current.identifier,
+        entries: [String: CachedSessionTokenEntry] = [:]
+    ) {
         self.schemaVersion = schemaVersion
+        self.timeZoneIdentifier = timeZoneIdentifier
         self.entries = entries
     }
 
-    public static func load(from url: URL) -> TokenUsageFileCache {
+    public static func load(from url: URL, expectedTimeZoneIdentifier: String = TimeZone.current.identifier) -> TokenUsageFileCache {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(TokenUsageFileCache.self, from: data),
-              decoded.schemaVersion == 2
+              decoded.schemaVersion == 3,
+              decoded.timeZoneIdentifier == expectedTimeZoneIdentifier
         else {
-            return TokenUsageFileCache()
+            return TokenUsageFileCache(timeZoneIdentifier: expectedTimeZoneIdentifier)
         }
         return decoded
     }
@@ -369,15 +407,18 @@ public struct PersistentDailyTokenLedger: Codable, Equatable, Sendable {
         }
     }
 
-    /// Merges freshly scanned daily buckets into the persistent ledger without ever losing rotated historical days.
-    public mutating func merge(fresh: [TokenClientKind: [String: TokenBucket]]) -> [TokenClientKind: [String: TokenBucket]] {
+    /// Merges freshly scanned exact daily buckets and coarse SQLite rotated-thread backfill into the persistent ledger.
+    /// Exact `.jsonl` buckets update monotonically; coarse SQLite backfill only fills days not already captured from exact logs.
+    public mutating func merge(
+        fresh: [TokenClientKind: [String: TokenBucket]],
+        sqliteBackfill: [TokenClientKind: [String: TokenBucket]] = [:]
+    ) -> [TokenClientKind: [String: TokenBucket]] {
         var mergedResult: [TokenClientKind: [String: TokenBucket]] = [:]
         for client in TokenClientKind.allCases {
             var storedMap = clients[client.rawValue] ?? [:]
             let freshMap = fresh[client] ?? [:]
             for (dayKey, freshBucket) in freshMap where !freshBucket.isEmpty {
                 if let existing = storedMap[dayKey] {
-                    // Prefer the bucket with higher totalTokens (or richer cache/output split on tie)
                     if freshBucket.totalTokens > existing.totalTokens
                         || (freshBucket.totalTokens == existing.totalTokens && freshBucket.outputTokens >= existing.outputTokens)
                     {
@@ -385,6 +426,14 @@ public struct PersistentDailyTokenLedger: Codable, Equatable, Sendable {
                     }
                 } else {
                     storedMap[dayKey] = freshBucket
+                }
+            }
+            if let backfillMap = sqliteBackfill[client] {
+                for (dayKey, backfillBucket) in backfillMap where !backfillBucket.isEmpty {
+                    // Only backfill historical days absent from the exact ledger so rotated multi-day threads never inflate recorded days
+                    if storedMap[dayKey] == nil {
+                        storedMap[dayKey] = backfillBucket
+                    }
                 }
             }
             if !storedMap.isEmpty {
@@ -549,11 +598,13 @@ public enum LocalTokenUsageCollector {
         let resolvedTraeCNAppSupport = homeDirectory.appendingPathComponent("Library/Application Support/Trae CN")
         let resolvedDoubaoAppSupport = doubaoWorkAppSupport ?? homeDirectory.appendingPathComponent("Library/Application Support/DoubaoWork")
 
-        let priorCache = cacheFileURL.map { TokenUsageFileCache.load(from: $0) } ?? TokenUsageFileCache()
+        let priorCache = cacheFileURL.map { TokenUsageFileCache.load(from: $0, expectedTimeZoneIdentifier: timeZone.identifier) }
+            ?? TokenUsageFileCache(timeZoneIdentifier: timeZone.identifier)
         var nextEntries: [String: CachedSessionTokenEntry] = [:]
         var cacheDirty = false
 
         var freshByClient: [TokenClientKind: [String: TokenBucket]] = [:]
+        var sqliteBackfillByClient: [TokenClientKind: [String: TokenBucket]] = [:]
         var availability: [TokenClientKind: ClientTelemetryAvailability] = [:]
 
         // 1. Antigravity (`~/.gemini/antigravity/token_usage_archive_v2.json`)
@@ -569,7 +620,7 @@ public enum LocalTokenUsageCollector {
 
         // 2. Codex (`~/.codex/sessions`, `archived_sessions`, + `state_5.sqlite` rotated-thread backfill)
         if FileManager.default.fileExists(atPath: codexHome.path) {
-            freshByClient[.codex] = collectCodexFamily(
+            let codexRes = collectCodexFamily(
                 root: codexHome,
                 cachePrefix: "codex",
                 sessionSubpaths: ["sessions", "archived_sessions"],
@@ -579,6 +630,8 @@ public enum LocalTokenUsageCollector {
                 cacheDirty: &cacheDirty,
                 timeZone: timeZone
             )
+            freshByClient[.codex] = codexRes.exact
+            sqliteBackfillByClient[.codex] = codexRes.sqliteBackfill
             availability[.codex] = .available
         } else {
             availability[.codex] = .notInstalled
@@ -614,7 +667,7 @@ public enum LocalTokenUsageCollector {
 
         // 5. Trae (`~/.trae/cli/sessions`, `archived_sessions`, + `cli/state_5.sqlite` rotated-thread backfill)
         if FileManager.default.fileExists(atPath: resolvedTraeHome.path) {
-            freshByClient[.trae] = collectCodexFamily(
+            let traeRes = collectCodexFamily(
                 root: resolvedTraeHome,
                 cachePrefix: "trae",
                 sessionSubpaths: ["cli/sessions", "cli/archived_sessions", "sessions", "archived_sessions"],
@@ -624,6 +677,8 @@ public enum LocalTokenUsageCollector {
                 cacheDirty: &cacheDirty,
                 timeZone: timeZone
             )
+            freshByClient[.trae] = traeRes.exact
+            sqliteBackfillByClient[.trae] = traeRes.sqliteBackfill
             availability[.trae] = .available
         } else {
             availability[.trae] = .notInstalled
@@ -643,8 +698,9 @@ public enum LocalTokenUsageCollector {
                 cacheDirty: &cacheDirty,
                 timeZone: timeZone
             )
-            if !unencryptedTraeCN.isEmpty {
-                freshByClient[.traeCN] = unencryptedTraeCN
+            if !unencryptedTraeCN.exact.isEmpty || !unencryptedTraeCN.sqliteBackfill.isEmpty {
+                freshByClient[.traeCN] = unencryptedTraeCN.exact
+                sqliteBackfillByClient[.traeCN] = unencryptedTraeCN.sqliteBackfill
                 availability[.traeCN] = .available
             } else {
                 availability[.traeCN] = .encryptedOrUnavailable(
@@ -679,13 +735,13 @@ public enum LocalTokenUsageCollector {
         }
 
         if let cacheFileURL, (cacheDirty || nextEntries.count != priorCache.entries.count) {
-            TokenUsageFileCache(entries: nextEntries).save(to: cacheFileURL)
+            TokenUsageFileCache(timeZoneIdentifier: timeZone.identifier, entries: nextEntries).save(to: cacheFileURL)
         }
 
-        // Merge with permanent daily historical ledger so rotated raw logs are never lost
+        // Merge with permanent daily historical ledger so rotated raw logs are never lost or double-counted
         var ledger = ledgerFileURL.map { PersistentDailyTokenLedger.load(from: $0) } ?? PersistentDailyTokenLedger()
         let beforeLedger = ledger
-        let mergedByClient = ledger.merge(fresh: freshByClient)
+        let mergedByClient = ledger.merge(fresh: freshByClient, sqliteBackfill: sqliteBackfillByClient)
         if let ledgerFileURL, ledger != beforeLedger {
             ledger.save(to: ledgerFileURL)
         }
@@ -717,9 +773,11 @@ public enum LocalTokenUsageCollector {
         nextEntries: inout [String: CachedSessionTokenEntry],
         cacheDirty: inout Bool,
         timeZone: TimeZone
-    ) -> [String: TokenBucket] {
-        var daily: [String: TokenBucket] = [:]
+    ) -> (exact: [String: TokenBucket], sqliteBackfill: [String: TokenBucket]) {
+        var exactDaily: [String: TokenBucket] = [:]
+        var sqliteBackfillDaily: [String: TokenBucket] = [:]
         var existingRolloutPaths = Set<String>()
+        var seenCanonicalFiles = Set<String>()
 
         for sub in sessionSubpaths {
             let subRoot = root.appendingPathComponent(sub)
@@ -730,6 +788,8 @@ public enum LocalTokenUsageCollector {
             ) else { continue }
 
             for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+                let canonical = fileURL.resolvingSymlinksInPath().path
+                guard seenCanonicalFiles.insert(canonical).inserted else { continue }
                 guard let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
                       vals.isRegularFile == true,
                       let mtime = vals.contentModificationDate
@@ -737,7 +797,7 @@ public enum LocalTokenUsageCollector {
 
                 existingRolloutPaths.insert(fileURL.path)
                 existingRolloutPaths.insert(fileURL.standardizedFileURL.path)
-                existingRolloutPaths.insert(fileURL.resolvingSymlinksInPath().path)
+                existingRolloutPaths.insert(canonical)
 
                 let size = UInt64(max(0, vals.fileSize ?? 0))
                 let mtimeMs = Int64((mtime.timeIntervalSince1970 * 1000.0).rounded())
@@ -752,32 +812,53 @@ public enum LocalTokenUsageCollector {
                 }
                 nextEntries[relKey] = CachedSessionTokenEntry(mtimeMs: mtimeMs, fileSize: size, dailyBuckets: fileBuckets)
                 for (dayKey, bucket) in fileBuckets {
-                    daily[dayKey] = (daily[dayKey] ?? .zero) + bucket
+                    exactDaily[dayKey] = (exactDaily[dayKey] ?? .zero) + bucket
                 }
             }
         }
 
         // Backfill older threads from `state_5.sqlite` whose raw rollout `.jsonl` files were rotated off disk
+        var seenThreadIDs = Set<String>()
+        var seenCanonicalDBs = Set<String>()
         for sqSub in sqliteSubpaths {
             let dbURL = root.appendingPathComponent(sqSub)
             guard FileManager.default.fileExists(atPath: dbURL.path) else { continue }
+            let canonicalDB = dbURL.resolvingSymlinksInPath().path
+            guard seenCanonicalDBs.insert(canonicalDB).inserted else { continue }
             let rotatedBuckets = extractRotatedThreadsFromCodexSQLite(
                 dbURL: dbURL,
                 existingRolloutPaths: existingRolloutPaths,
+                seenThreadIDs: &seenThreadIDs,
                 timeZone: timeZone
             )
             for (dayKey, bucket) in rotatedBuckets {
-                daily[dayKey] = (daily[dayKey] ?? .zero) + bucket
+                sqliteBackfillDaily[dayKey] = (sqliteBackfillDaily[dayKey] ?? .zero) + bucket
             }
         }
 
-        return daily
+        return (exactDaily, sqliteBackfillDaily)
     }
 
-    /// Reads `threads` + `thread_spawn_edges` in read-only mode to recover rotated historical threads while subtracting fork-inherited baselines.
     public static func extractRotatedThreadsFromCodexSQLite(
         dbURL: URL,
         existingRolloutPaths: Set<String>,
+        timeZone: TimeZone = .current
+    ) -> [String: TokenBucket] {
+        var seen = Set<String>()
+        return extractRotatedThreadsFromCodexSQLite(
+            dbURL: dbURL,
+            existingRolloutPaths: existingRolloutPaths,
+            seenThreadIDs: &seen,
+            timeZone: timeZone
+        )
+    }
+
+    /// Reads `threads` + `thread_spawn_edges` in read-only mode to recover rotated historical threads
+    /// while subtracting fork-inherited baselines and distributing multi-day threads across their active days.
+    public static func extractRotatedThreadsFromCodexSQLite(
+        dbURL: URL,
+        existingRolloutPaths: Set<String>,
+        seenThreadIDs: inout Set<String>,
         timeZone: TimeZone = .current
     ) -> [String: TokenBucket] {
         var db: OpaquePointer?
@@ -856,8 +937,14 @@ public enum LocalTokenUsageCollector {
         dayFmt.timeZone = timeZone
         dayFmt.dateFormat = "yyyy-MM-dd"
 
+        func normalizeEpochSeconds(_ raw: Int64) -> TimeInterval {
+            guard raw > 0 else { return 0 }
+            return raw > 10_000_000_000 ? (Double(raw) / 1000.0) : Double(raw)
+        }
+
         var daily: [String: TokenBucket] = [:]
         for (tid, row) in threads {
+            guard seenThreadIDs.insert(tid).inserted else { continue }
             if !row.rolloutPath.isEmpty {
                 if existingRolloutPaths.contains(row.rolloutPath)
                     || FileManager.default.fileExists(atPath: row.rolloutPath)
@@ -866,22 +953,42 @@ public enum LocalTokenUsageCollector {
                 }
             }
             var baseline: Int64 = 0
-            if let pid = parentByChild[tid], let pRow = threads[pid], pRow.tokensUsed <= row.tokensUsed {
-                baseline = pRow.tokensUsed
+            if let pid = parentByChild[tid], let pRow = threads[pid] {
+                let pCreated = normalizeEpochSeconds(pRow.createdAt)
+                let pUpdated = max(pCreated, normalizeEpochSeconds(pRow.updatedAt))
+                let cCreated = normalizeEpochSeconds(row.createdAt)
+                if pRow.tokensUsed <= row.tokensUsed && (pUpdated <= cCreated + 60 || cCreated <= 0) {
+                    baseline = pRow.tokensUsed
+                } else if cCreated > pCreated && pUpdated > pCreated {
+                    // Parent continued running after forking child: estimate parent's pre-fork tokens proportionally
+                    let preForkFrac = min(max((cCreated - pCreated) / (pUpdated - pCreated), 0.0), 1.0)
+                    baseline = min(row.tokensUsed, Int64((Double(pRow.tokensUsed) * preForkFrac).rounded()))
+                }
             }
             let delta = max(0, row.tokensUsed - baseline)
             guard delta > 0 else { continue }
 
-            let ts = row.updatedAt > 0 ? row.updatedAt : row.createdAt
-            guard ts > 0 else { continue }
-            let dayKey = dayFmt.string(from: Date(timeIntervalSince1970: Double(ts)))
+            let endSec = normalizeEpochSeconds(row.updatedAt > 0 ? row.updatedAt : row.createdAt)
+            let startSec = normalizeEpochSeconds(row.createdAt > 0 ? row.createdAt : row.updatedAt)
+            guard endSec > 0 else { continue }
 
-            // SQLite `threads.tokens_used` stores exact total_tokens without split; apply empirical Codex cached/uncached/output mix for CU while preserving exact totalTokens!
-            let estCached = Int64((Double(delta) * 0.90).rounded(.down))
-            let estOutput = Int64((Double(delta) * 0.005).rounded(.down))
-            let estUncached = max(0, delta - estCached - estOutput)
-            let bucket = TokenBucket(uncachedInputTokens: estUncached, cachedInputTokens: estCached, outputTokens: estOutput)
-            daily[dayKey] = (daily[dayKey] ?? .zero) + bucket
+            let startDay = cal.startOfDay(for: Date(timeIntervalSince1970: min(startSec > 0 ? startSec : endSec, endSec)))
+            let endDay = cal.startOfDay(for: Date(timeIntervalSince1970: endSec))
+            let spanDays = min(60, max(1, (cal.dateComponents([.day], from: startDay, to: endDay).day ?? 0) + 1))
+
+            let perDayBase = delta / Int64(spanDays)
+            let remainder = delta - (perDayBase * Int64(spanDays))
+            for idx in 0..<spanDays {
+                guard let d = cal.date(byAdding: .day, value: idx, to: startDay) else { continue }
+                let dayDelta = perDayBase + (idx == spanDays - 1 ? remainder : 0)
+                guard dayDelta > 0 else { continue }
+                let dayKey = dayFmt.string(from: d)
+                let estCached = Int64((Double(dayDelta) * 0.90).rounded(.down))
+                let estOutput = Int64((Double(dayDelta) * 0.005).rounded(.down))
+                let estUncached = max(0, dayDelta - estCached - estOutput)
+                let bucket = TokenBucket(uncachedInputTokens: estUncached, cachedInputTokens: estCached, outputTokens: estOutput)
+                daily[dayKey] = (daily[dayKey] ?? .zero) + bucket
+            }
         }
 
         return daily
@@ -1052,7 +1159,7 @@ public enum LocalTokenUsageCollector {
         dayFmt.dateFormat = "yyyy-MM-dd"
 
         var result: [String: TokenBucket] = [:]
-        var previousTotalTokens: Int64?
+        var seenTotalTokens = Set<Int64>()
 
         for line in lines {
             guard line.contains("\"token_count\""), line.contains("\"last_token_usage\"") else {
@@ -1068,11 +1175,8 @@ public enum LocalTokenUsageCollector {
 
             if let totalUsage = info["total_token_usage"] as? [String: Any] {
                 let totalTok = int64Value(totalUsage["total_tokens"])
-                if totalTok > 0, previousTotalTokens == totalTok {
+                if totalTok > 0 && !seenTotalTokens.insert(totalTok).inserted {
                     continue
-                }
-                if totalTok > 0 {
-                    previousTotalTokens = totalTok
                 }
             }
 
@@ -1138,12 +1242,11 @@ public enum LocalTokenUsageCollector {
             let bucket = TokenBucket(uncachedInputTokens: uncached, cachedInputTokens: cached, outputTokens: output)
             guard !bucket.isEmpty else { continue }
 
-            let dayKey: String
-            if let tsMs = (obj["time"] as? NSNumber)?.doubleValue, tsMs > 1_000_000_000_000 {
-                dayKey = dayFmt.string(from: Date(timeIntervalSince1970: tsMs / 1000.0))
-            } else {
-                dayKey = fallbackDay
-            }
+            let dayKey = resolveEventDayKey(
+                rawTime: obj["time"] ?? obj["timestamp"] ?? d["time"],
+                dayFormatter: dayFmt,
+                fallbackDay: fallbackDay
+            )
             result[dayKey] = (result[dayKey] ?? .zero) + bucket
         }
         return result
@@ -1162,6 +1265,7 @@ public enum LocalTokenUsageCollector {
         dayFmt.dateFormat = "yyyy-MM-dd"
         let fallbackDay = dayFmt.string(from: fallbackDate)
 
+        var seenEventKeys = Set<String>()
         var result: [String: TokenBucket] = [:]
         for line in lines {
             guard line.contains("\"usage\""),
@@ -1171,17 +1275,23 @@ public enum LocalTokenUsageCollector {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { continue }
 
+            if let scope = ((obj["usageScope"] as? String) ?? (obj["usage_scope"] as? String))?.lowercased(),
+               scope == "session" || scope == "summary" || scope == "total"
+            {
+                continue
+            }
+
             let usageDict: [String: Any]?
-            let tsMs: Double?
+            let rawTime: Any?
             if let direct = obj["usage"] as? [String: Any] {
                 usageDict = direct
-                tsMs = (obj["time"] as? NSNumber)?.doubleValue
+                rawTime = obj["time"] ?? obj["timestamp"] ?? obj["created_at"]
             } else if let msg = obj["message"] as? [String: Any], let nested = msg["usage"] as? [String: Any] {
                 usageDict = nested
-                tsMs = (msg["time"] as? NSNumber)?.doubleValue ?? (obj["time"] as? NSNumber)?.doubleValue
+                rawTime = msg["time"] ?? msg["timestamp"] ?? obj["time"] ?? obj["timestamp"]
             } else {
                 usageDict = nil
-                tsMs = nil
+                rawTime = nil
             }
 
             guard let u = usageDict else { continue }
@@ -1196,15 +1306,36 @@ public enum LocalTokenUsageCollector {
             )
             guard !bucket.isEmpty else { continue }
 
-            let dayKey: String
-            if let tsMs, tsMs > 1_000_000_000_000 {
-                dayKey = dayFmt.string(from: Date(timeIntervalSince1970: tsMs / 1000.0))
-            } else {
-                dayKey = fallbackDay
+            if let eid = (obj["id"] as? String) ?? (obj["event_id"] as? String) ?? ((obj["message"] as? [String: Any])?["id"] as? String),
+               !eid.isEmpty
+            {
+                guard seenEventKeys.insert(eid).inserted else { continue }
             }
+
+            let dayKey = resolveEventDayKey(rawTime: rawTime, dayFormatter: dayFmt, fallbackDay: fallbackDay)
             result[dayKey] = (result[dayKey] ?? .zero) + bucket
         }
         return result
+    }
+
+    private static func resolveEventDayKey(rawTime: Any?, dayFormatter: DateFormatter, fallbackDay: String) -> String {
+        if let num = (rawTime as? NSNumber)?.doubleValue, num > 0 {
+            if num > 10_000_000_000 {
+                return dayFormatter.string(from: Date(timeIntervalSince1970: num / 1000.0))
+            } else if num > 1_000_000_000 {
+                return dayFormatter.string(from: Date(timeIntervalSince1970: num))
+            }
+        }
+        if let str = rawTime as? String {
+            if let isoDate = QuotaDateParser.parseISO8601(str) {
+                return dayFormatter.string(from: isoDate)
+            }
+            if let num = Double(str), num > 1_000_000_000 {
+                let sec = num > 10_000_000_000 ? (num / 1000.0) : num
+                return dayFormatter.string(from: Date(timeIntervalSince1970: sec))
+            }
+        }
+        return fallbackDay
     }
 
     // MARK: - Private File & Decompression Helpers

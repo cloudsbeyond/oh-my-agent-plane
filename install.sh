@@ -34,7 +34,9 @@ chmod 755 "$APP_BUNDLE/Contents/MacOS/OhMyAgentPlane"
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 if [[ -f "$SCRIPT_DIR/config/compute-capacity.json" ]]; then
   cp "$SCRIPT_DIR/config/compute-capacity.json" "$APP_BUNDLE/Contents/Resources/compute-capacity.json"
-  cp "$SCRIPT_DIR/config/compute-capacity.json" "$APP_SUPPORT_DIR/compute-capacity.json"
+  if [[ ! -f "$APP_SUPPORT_DIR/compute-capacity.json" ]]; then
+    cp "$SCRIPT_DIR/config/compute-capacity.json" "$APP_SUPPORT_DIR/compute-capacity.json"
+  fi
 fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
@@ -55,9 +57,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.0.0</string>
+  <string>2.2.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -87,7 +89,12 @@ ensure_config_key() {
   fi
 }
 
-sed -i '' "s#^REFRESH_INTERVAL_SECONDS=.*#REFRESH_INTERVAL_SECONDS=\"${REFRESH_INTERVAL}\"#" "$CONF_FILE"
+if [[ $# -ge 1 ]]; then
+  sed -i '' "s#^REFRESH_INTERVAL_SECONDS=.*#REFRESH_INTERVAL_SECONDS=\"${REFRESH_INTERVAL}\"#" "$CONF_FILE"
+else
+  ensure_config_key "REFRESH_INTERVAL_SECONDS" "300"
+fi
+ensure_config_key "MASK_LOGGED_IPS" "1"
 ensure_config_key "PUBLIC_IP_PROBES" "ipinfo-json|https://ipinfo.io/json;ipapi-json|https://ipapi.co/json/;ipwhois-json|https://ipwho.is/"
 ensure_config_key "CHATGPT_TRACE_URL" "https://chatgpt.com/cdn-cgi/trace"
 ensure_config_key "CHATGPT_API_URL" "https://api.openai.com"
@@ -97,7 +104,10 @@ ensure_config_key "EXPECTED_LOCS" "JP SG"
 ensure_config_key "KIMI_BIN" "\$HOME/.kimi-code/bin/kimi"
 ensure_config_key "CODEX_BIN" "\$HOME/.local/bin/codex"
 ensure_config_key "AGY_BIN" "\$HOME/.local/bin/agy"
-ensure_config_key "KIMI_BILLING_ANCHOR_DAY" "15"
+ensure_config_key "KIMI_QUOTA_WINDOWS" "5h,monthly"
+ensure_config_key "CHATGPT_QUOTA_WINDOWS" "auto"
+ensure_config_key "GEMINI_QUOTA_WINDOWS" "auto"
+ensure_config_key "KIMI_BILLING_ANCHOR_DAY" "0"
 ensure_config_key "CHATGPT_BILLING_ANCHOR_DAY" "0"
 ensure_config_key "GEMINI_BILLING_ANCHOR_DAY" "0"
 ensure_config_key "COMPUTE_CAPACITY_FILE" "\$HOME/Library/Application Support/oh-my-agent-plane/compute-capacity.json"
@@ -128,9 +138,9 @@ cat > "$NEW_PLIST" <<PLIST
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/tmp/oh-my-agent-plane.out</string>
+  <string>$LOG_DIR/daemon.out</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/oh-my-agent-plane.err</string>
+  <string>$LOG_DIR/daemon.err</string>
 </dict>
 </plist>
 PLIST

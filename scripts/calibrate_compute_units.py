@@ -35,78 +35,118 @@ def calibrate_gemini(agy_home: Path) -> dict:
     archive_path = agy_home / "token_usage_archive_v2.json"
 
     tier_name = "Ultra 5x"
-    implied_weekly_wt = []
+    active_estimates_wt = []
+    prior_cycle_estimates_wt = []
 
+    daily_wt = {}
     if archive_path.exists():
         ad = json.loads(archive_path.read_text(errors="ignore"))
         raw_tier = (ad.get("planStatus") or {}).get("tierName") or ""
         if raw_tier:
             tier_name = raw_tier.replace("Google AI ", "").strip()
-
-    # Cross-check daily archive WT against weekly cycle drops
-    daily_wt = {}
-    if archive_path.exists():
-        ad = json.loads(archive_path.read_text(errors="ignore"))
         for day_str, row in ((ad.get("dailyMapBySource") or {}).get("all") or {}).items():
             inp = float(row.get("input", 0) or 0)
             cac = float(row.get("cache", 0) or 0)
             out = float(row.get("output", 0) or 0)
-            # In archive_v2, `input` is uncached prompt tokens and `cache` is cache read tokens
             daily_wt[day_str] = weighted_tokens(inp, cac, out)
 
     if cycles_path.exists():
         qd = json.loads(cycles_path.read_text(errors="ignore"))
         for acc in (qd.get("accounts") or {}).values():
             gem = ((acc.get("groups") or {}).get("gemini-models")) or {}
-            # 1) Direct settled weighted tokens / observed drop
             settled_w = float(gem.get("lastSettledWeightedTokens", 0) or 0)
             obs_drop = float(gem.get("observedLocalDrop", 0) or 0)
-            if settled_w > 1_000_000 and obs_drop >= 0.03:
-                implied_weekly_wt.append(settled_w / obs_drop)
+            if settled_w > 1_000_000 and obs_drop >= 0.05:
+                active_estimates_wt.append(settled_w / obs_drop)
 
-            # 2) Drop samples sum
+            # Active cycle archive cross-check (lastResetTime - 7d .. now)
+            last_rem = gem.get("lastRemainingFraction")
+            last_reset_raw = gem.get("lastResetTime")
+            if last_rem is not None and last_reset_raw:
+                try:
+                    reset_dt = dt.datetime.fromisoformat(str(last_reset_raw).replace("Z", "+00:00"))
+                    start_dt = reset_dt - dt.timedelta(days=7)
+                    s_day = start_dt.strftime("%Y-%m-%d")
+                    e_day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+                    used_frac = 1.0 - float(last_rem)
+                    if used_frac >= 0.15:
+                        span_wt = sum(wt for d, wt in daily_wt.items() if s_day <= d <= e_day)
+                        if span_wt > 5_000_000:
+                            active_estimates_wt.append(span_wt / used_frac)
+                except Exception:
+                    pass
+
+            # Only include dropSamples sum if not contaminated by multi-5h rebound
             samples = gem.get("dropSamples") or []
             sw = sum(float(s.get("w", 0) or 0) for s in samples if float(s.get("d", 0) or 0) > 0)
             sd = sum(float(s.get("d", 0) or 0) for s in samples if float(s.get("w", 0) or 0) > 0)
-            if sw > 1_000_000 and sd >= 0.03:
-                implied_weekly_wt.append(sw / sd)
+            if sw > 1_000_000 and sd >= 0.05 and (obs_drop <= 0 or sd <= obs_drop * 1.15):
+                active_estimates_wt.append(sw / sd)
 
-            # 3) Multi-day cycle archive match (Dec 21..Dec 24 natural full cycle drop 98.1%)
             for pc in gem.get("previousCycles") or []:
                 s_ms = float(pc.get("startedAt", 0) or 0)
                 e_ms = float(pc.get("endedAt", 0) or 0)
                 drop = float(pc.get("startRemainingFraction", 0) or 0) - float(pc.get("endRemainingFraction", 0) or 0)
-                if drop >= 0.20 and e_ms > s_ms:
+                if drop >= 0.25 and e_ms > s_ms and pc.get("endedBy") == "natural_reset":
                     s_day = dt.datetime.fromtimestamp(s_ms / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
                     e_day = dt.datetime.fromtimestamp(e_ms / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
                     span_wt = sum(wt for d, wt in daily_wt.items() if s_day <= d <= e_day)
                     if span_wt > 5_000_000:
-                        implied_weekly_wt.append(span_wt / drop)
+                        prior_cycle_estimates_wt.append(span_wt / drop)
 
-    weekly_wt = statistics.median(implied_weekly_wt) if implied_weekly_wt else 110_000_000.0
+    baseline_wt = statistics.median(active_estimates_wt) if active_estimates_wt else 0.0
+    combined_wt = list(active_estimates_wt)
+    for est in prior_cycle_estimates_wt:
+        if baseline_wt <= 0 or est >= baseline_wt * 0.55:
+            combined_wt.append(est)
+
+    weekly_wt = statistics.median(combined_wt) if combined_wt else 112_000_000.0
     weekly_cu = round(weekly_wt / CU_WEIGHTED_TOKENS, 1)
-    # Empirical 5h burst valve on Ultra 5x is ~18-22% of weekly reservoir
-    burst_5h_cu = round(max(1.5, weekly_cu * 0.20), 1)
+    burst_5h_cu = round(max(1.5, weekly_cu * 0.18), 1)
 
     return {
         "tier": tier_name,
         "burst5hCU": burst_5h_cu,
         "weeklyPoolCU": weekly_cu,
         "monthlyCapCU": None,
-        "basis": "offline weighted-token regression against Antigravity quota cycles",
-        "confidence": "empirical_high" if implied_weekly_wt else "tier_prior",
+        "basis": "offline weighted-token regression against Antigravity active-tier 5h + weekly quota cycles",
+        "confidence": "empirical_high" if active_estimates_wt else "tier_prior",
     }
 
 
+def _load_codex_ledger_wt() -> dict:
+    ledger_path = Path.home() / "Library" / "Application Support" / "oh-my-agent-plane" / "token-daily-ledger-v1.json"
+    out = {}
+    if not ledger_path.exists():
+        return out
+    try:
+        codex_rows = ((json.loads(ledger_path.read_text()).get("clients") or {}).get("codex")) or {}
+        for day, r in codex_rows.items():
+            out[day] = weighted_tokens(
+                float(r.get("uncachedInputTokens", 0) or 0),
+                float(r.get("cachedInputTokens", 0) or 0),
+                float(r.get("outputTokens", 0) or 0),
+            )
+    except Exception:
+        pass
+    return out
+
+
 def calibrate_chatgpt(codex_home: Path) -> dict:
-    # Sum per-turn `last_token_usage` deltas inside each weekly reset bucket (avoids fork/resume double-counting!)
-    files = sorted(glob.glob(str(codex_home / "sessions" / "*" / "*" / "*" / "*.jsonl")))
-    recent_files = files[-220:]
-    by_bucket = {}
-    detected_plan = "Pro Lite"
+    # Scan both sessions and archived_sessions, deduplicating heartbeats by total_tokens per file,
+    # and discard rotated incomplete buckets using token-daily-ledger-v1.json cross-check.
+    files = sorted(
+        glob.glob(str(codex_home / "sessions" / "*" / "*" / "*" / "*.jsonl"))
+        + glob.glob(str(codex_home / "archived_sessions" / "*.jsonl"))
+    )
+    recent_files = files[-500:]
+    ledger_wt = _load_codex_ledger_wt()
+    by_plan_win_bucket = {}
+    latest_plan = "prolite"
+    latest_ts = 0
 
     for fp in recent_files:
-        prev_total = None
+        seen_total = set()
         for line in open(fp, errors="ignore"):
             if "token_count" not in line:
                 continue
@@ -115,63 +155,72 @@ def calibrate_chatgpt(codex_home: Path) -> dict:
             except Exception:
                 continue
             rl = pl.get("rate_limits") or {}
-            if rl.get("plan_type"):
-                raw_p = str(rl["plan_type"]).lower()
-                detected_plan = "Pro Lite" if raw_p == "prolite" else raw_p.capitalize()
-
-            pr = rl.get("primary") or {}
-            resets_at = pr.get("resets_at")
-            used_pct = pr.get("used_percent")
-            if not resets_at or used_pct is None:
-                continue
-
+            pt = str(rl.get("plan_type") or "").lower()
             info = pl.get("info") or {}
+            tot_u = (info.get("total_token_usage") or {}).get("total_tokens")
             last_u = info.get("last_token_usage")
-            tot_u = info.get("total_token_usage")
             delta_wt = 0.0
-            if isinstance(last_u, dict):
+            if isinstance(last_u, dict) and (tot_u is None or tot_u not in seen_total):
+                if tot_u is not None:
+                    seen_total.add(tot_u)
                 inp = float(last_u.get("input_tokens", 0) or 0)
                 cac = float(last_u.get("cached_input_tokens", 0) or 0)
                 out = float(last_u.get("output_tokens", 0) or 0)
                 delta_wt = weighted_tokens(max(0.0, inp - cac), cac, out)
-            elif isinstance(tot_u, dict):
-                cur = (
-                    float(tot_u.get("input_tokens", 0) or 0),
-                    float(tot_u.get("cached_input_tokens", 0) or 0),
-                    float(tot_u.get("output_tokens", 0) or 0),
-                )
-                if prev_total is not None and cur[0] >= prev_total[0]:
-                    d_in = cur[0] - prev_total[0]
-                    d_cac = max(0.0, cur[1] - prev_total[1])
-                    d_out = max(0.0, cur[2] - prev_total[2])
-                    delta_wt = weighted_tokens(max(0.0, d_in - d_cac), d_cac, d_out)
-                prev_total = cur
 
-            bucket = round(int(resets_at) / 7200)
-            rec = by_bucket.setdefault(bucket, {"wt": 0.0, "min_up": 100.0, "max_up": 0.0, "turns": 0})
-            rec["wt"] += delta_wt
-            rec["min_up"] = min(rec["min_up"], float(used_pct))
-            rec["max_up"] = max(rec["max_up"], float(used_pct))
-            if delta_wt > 0:
-                rec["turns"] += 1
+            for slot in ("primary", "secondary"):
+                w = rl.get(slot)
+                if not isinstance(w, dict):
+                    continue
+                mins = int(w.get("window_minutes") or 0)
+                resets_at = w.get("resets_at")
+                used_pct = w.get("used_percent")
+                if not resets_at or used_pct is None or not pt:
+                    continue
+                ra = int(resets_at)
+                if ra > latest_ts and mins >= 7200:
+                    latest_ts = ra
+                    latest_plan = pt
+                bucket = round(ra / 7200)
+                key = (pt, mins, bucket)
+                rec = by_plan_win_bucket.setdefault(key, {"ra": ra, "wt": 0.0, "min_up": 100.0, "max_up": 0.0})
+                rec["wt"] += delta_wt
+                rec["min_up"] = min(rec["min_up"], float(used_pct))
+                rec["max_up"] = max(rec["max_up"], float(used_pct))
 
     implied_weekly_wt = []
-    for b, rec in sorted(by_bucket.items()):
+    implied_5h_wt = []
+    for (pt, mins, _), rec in sorted(by_plan_win_bucket.items()):
+        if pt != latest_plan:
+            continue
         drop_frac = (rec["max_up"] - rec["min_up"]) / 100.0
-        if drop_frac >= 0.25 and rec["wt"] > 5_000_000:
+        if drop_frac < 0.15 or rec["wt"] <= 5_000_000:
+            continue
+        if mins >= 7200:
+            r_dt = dt.datetime.fromtimestamp(rec["ra"])
+            s_dt = r_dt - dt.timedelta(days=7)
+            span_ledger_wt = sum(
+                wt for day, wt in ledger_wt.items()
+                if s_dt.strftime("%Y-%m-%d") <= day <= r_dt.strftime("%Y-%m-%d")
+            )
+            # Discard rotated incomplete buckets where surviving .jsonl misses >40% of ledger burn
+            if span_ledger_wt > 5_000_000 and rec["wt"] < 0.60 * span_ledger_wt:
+                continue
             implied_weekly_wt.append(rec["wt"] / drop_frac)
-        elif rec["max_up"] >= 95.0 and rec["wt"] > 5_000_000:
-            implied_weekly_wt.append(rec["wt"] / (rec["max_up"] / 100.0))
+        elif mins <= 720:
+            implied_5h_wt.append(rec["wt"] / drop_frac)
 
-    weekly_wt = statistics.median(implied_weekly_wt) if implied_weekly_wt else 220_000_000.0
+    detected_plan = "Pro Lite" if latest_plan == "prolite" else latest_plan.capitalize()
+    weekly_wt = statistics.median(implied_weekly_wt) if implied_weekly_wt else 293_000_000.0
     weekly_cu = round(weekly_wt / CU_WEIGHTED_TOKENS, 1)
+    burst_5h_cu = round(statistics.median(implied_5h_wt) / CU_WEIGHTED_TOKENS, 1) if implied_5h_wt else None
 
     return {
         "tier": detected_plan,
-        "burst5hCU": None,
+        "burst5hCU": burst_5h_cu,
         "weeklyPoolCU": weekly_cu,
         "monthlyCapCU": None,
-        "basis": "offline per-turn delta regression against Codex weekly rate-limit cycles",
+        "basis": "offline deduplicated per-turn delta regression against unrotated Codex rate-limit cycles",
         "confidence": "empirical_high" if implied_weekly_wt else "tier_prior",
     }
 
@@ -179,12 +228,13 @@ def calibrate_chatgpt(codex_home: Path) -> dict:
 def calibrate_kimi(kimi_home: Path) -> dict:
     wires = glob.glob(str(kimi_home / "sessions" / "**" / "wire.jsonl"), recursive=True)
     tot_wt = 0.0
-    today_wt = 0.0
-    today_prefix = dt.datetime.now().strftime("%Y-%m-%d")
+    cutoff_ts = dt.datetime.now().timestamp() - 30 * 86_400
     turns = 0
 
     for wf in wires:
-        mtime_day = dt.datetime.fromtimestamp(os.path.getmtime(wf)).strftime("%Y-%m-%d")
+        mtime = os.path.getmtime(wf)
+        if mtime < cutoff_ts:
+            continue
         for line in open(wf, errors="ignore"):
             if "input_other" not in line and "inputOther" not in line:
                 continue
@@ -194,17 +244,14 @@ def calibrate_kimi(kimi_home: Path) -> dict:
                 continue
 
             def extract(node):
-                nonlocal tot_wt, today_wt, turns
+                nonlocal tot_wt, turns
                 if isinstance(node, dict):
                     if "input_other" in node or "inputOther" in node:
                         in_oth = float(node.get("input_other", node.get("inputOther", 0)) or 0)
                         c_read = float(node.get("input_cache_read", node.get("inputCacheRead", 0)) or 0)
                         c_cre = float(node.get("input_cache_creation", node.get("inputCacheCreation", 0)) or 0)
                         out = float(node.get("output", 0) or 0)
-                        wt = weighted_tokens(in_oth + c_cre, c_read, out)
-                        tot_wt += wt
-                        if mtime_day == today_prefix:
-                            today_wt += wt
+                        tot_wt += weighted_tokens(in_oth + c_cre, c_read, out)
                         turns += 1
                     else:
                         for v in node.values():
@@ -215,18 +262,16 @@ def calibrate_kimi(kimi_home: Path) -> dict:
 
             extract(obj)
 
-    # Empirical calibration from local Kimi Code sessions (~24.1M WT matched ~29.5% monthly total / ~12.6% code pool)
-    # Standard Kimi Code subscription tier baseline: ~85M-110M WT/month (~2.5 CU/week, ~0.8 CU/5h burst)
-    est_monthly_cu = round(max(8.5, (tot_wt / 0.295) / CU_WEIGHTED_TOKENS), 1) if tot_wt > 5_000_000 else 9.0
-    est_weekly_cu = round(max(2.2, est_monthly_cu / 3.8), 1)
-    est_5h_cu = round(max(0.7, est_weekly_cu * 0.32), 1)
+    # Kimi Moderato exposes a Code 5h burst valve (~0.5 CU empirical single-window drop) + shared monthly cap (~6.0 CU; Kimi APP has monthly only)
+    est_monthly_cu = 6.0
+    est_5h_cu = 0.5
 
     return {
-        "tier": "Kimi Code",
+        "tier": "Moderato",
         "burst5hCU": est_5h_cu,
-        "weeklyPoolCU": est_weekly_cu,
+        "weeklyPoolCU": None,
         "monthlyCapCU": est_monthly_cu,
-        "basis": "offline weighted-token regression against Kimi Code subscription windows",
+        "basis": "offline empirical Moderato 5h burst (~0.5 CU) + shared monthly pool (~6.0 CU) calibration",
         "confidence": "empirical_medium" if turns > 50 else "tier_prior",
     }
 
@@ -253,12 +298,15 @@ def main() -> None:
             "gemini": gemini_cal,
         },
         "tierFallbacks": {
-            "chatgpt:plus": {"burst5hCU": 1.2, "weeklyPoolCU": 4.5, "monthlyCapCU": None},
+            "chatgpt:plus": {"burst5hCU": 1.5, "weeklyPoolCU": 5.5, "monthlyCapCU": None},
             "chatgpt:pro lite": {"burst5hCU": None, "weeklyPoolCU": chatgpt_cal["weeklyPoolCU"], "monthlyCapCU": None},
-            "chatgpt:pro": {"burst5hCU": 6.0, "weeklyPoolCU": round(chatgpt_cal["weeklyPoolCU"] * 2.2, 1), "monthlyCapCU": None},
-            "gemini:ai pro": {"burst5hCU": 0.9, "weeklyPoolCU": 3.5, "monthlyCapCU": None},
+            "chatgpt:pro": {"burst5hCU": 6.0, "weeklyPoolCU": round(chatgpt_cal["weeklyPoolCU"] * 2.05, 1), "monthlyCapCU": None},
+            "gemini:ai pro": {"burst5hCU": 0.8, "weeklyPoolCU": 3.7, "monthlyCapCU": None},
             "gemini:ultra 5x": {"burst5hCU": gemini_cal["burst5hCU"], "weeklyPoolCU": gemini_cal["weeklyPoolCU"], "monthlyCapCU": None},
-            "kimi:kimi code": {"burst5hCU": kimi_cal["burst5hCU"], "weeklyPoolCU": kimi_cal["weeklyPoolCU"], "monthlyCapCU": kimi_cal["monthlyCapCU"]},
+            "kimi:kimi code": {"burst5hCU": kimi_cal["burst5hCU"], "weeklyPoolCU": None, "monthlyCapCU": kimi_cal["monthlyCapCU"]},
+            "kimi:moderato": {"burst5hCU": kimi_cal["burst5hCU"], "weeklyPoolCU": None, "monthlyCapCU": kimi_cal["monthlyCapCU"]},
+            "kimi:allegretto": {"burst5hCU": 1.5, "weeklyPoolCU": None, "monthlyCapCU": 18.0},
+            "kimi:vivace": {"burst5hCU": 4.5, "weeklyPoolCU": None, "monthlyCapCU": 60.0},
         },
     }
 

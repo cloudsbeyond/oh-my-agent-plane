@@ -7,11 +7,11 @@ final class PlaneViewModel: ObservableObject {
     @Published var state = AgentPlaneState()
     @Published var isRefreshing = false
     @Published var launchAtLogin = false
-    var forceShowTokenTrendPreview = false
+    @Published var expectedCountries: Set<String>
     var previewScrollToEarliestHistory = false
-    let expectedCountries: Set<String>
 
     var onRefresh: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     var onOpenTrace: (() -> Void)?
     var onOpenLogs: (() -> Void)?
     var onToggleLaunchAtLogin: (() -> Void)?
@@ -87,15 +87,15 @@ private struct AgentQuotasSectionView: View {
         let recommended = plan.recommendedPrimary
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Text("多 Agent 算力供给与账期")
+                Text("多 Agent 套餐限额与月订阅进度")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if plan.portfolioMonthlyTotalCU > 0.1 {
+                if plan.portfolioSevenDayDeliverableCU > 0.05 {
                     Text(String(
-                        format: "月总余 %.1f / %.1f %@",
-                        plan.portfolioMonthlyDeliverableCU,
-                        plan.portfolioMonthlyTotalCU,
+                        format: "5h并发 %.1f · 7d可供 %.1f %@",
+                        plan.portfolioInstantBurstCU,
+                        plan.portfolioSevenDayDeliverableCU,
                         plan.unitName
                     ))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -108,7 +108,7 @@ private struct AgentQuotasSectionView: View {
             }
 
             if forecasts.isEmpty {
-                Text("正在同步本机 Kimi / ChatGPT / Gemini 供给与账期...")
+                Text("正在同步本机 Kimi / ChatGPT / Gemini 限额与供给...")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
@@ -132,7 +132,7 @@ private struct AgentQuotaCardView: View {
 
     var body: some View {
         let snap = forecast.snapshot
-        let month = forecast.monthlySupply
+        let supply = forecast.supply
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Circle()
@@ -152,9 +152,10 @@ private struct AgentQuotaCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
 
-                Text(String(format: "%.1fCU/周", month.computeSpec.weeklyPoolCU))
+                Text(supply.computeSpec.scaleBadgeText(for: snap.windows, unitName: "CU"))
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
 
                 Spacer()
 
@@ -172,18 +173,37 @@ private struct AgentQuotaCardView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-            } else {
+            } else if forecast.windowForecasts.count <= 2 {
                 HStack(spacing: 8) {
                     ForEach(forecast.windowForecasts) { wf in
                         QuotaWindowGaugeView(windowForecast: wf)
                     }
                 }
+            } else {
+                let topGates = forecast.windowForecasts.filter { $0.window.kind != .monthly }
+                let monthlyGates = forecast.windowForecasts.filter { $0.window.kind == .monthly }
+                VStack(spacing: 5) {
+                    if !topGates.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(topGates) { wf in
+                                QuotaWindowGaugeView(windowForecast: wf)
+                            }
+                        }
+                    }
+                    ForEach(monthlyGates) { wf in
+                        QuotaWindowGaugeView(windowForecast: wf)
+                    }
+                }
             }
 
-            MonthlyCycleBarView(monthly: month, regime: forecast.regime)
+            MonthlySubscriptionBarView(
+                agent: snap.agent,
+                progress: supply.subscriptionProgress,
+                unitName: "CU"
+            )
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4.5)
+        .padding(.vertical, 5.0)
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(Color.primary.opacity(isRecommended ? 0.055 : 0.03))
@@ -218,15 +238,18 @@ private struct QuotaWindowGaugeView: View {
                 Text(windowForecast.roleLabel)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 if let resetAt = win.resetAt {
                     Text("↻\(ForecastEngine.formatResetShort(resetAt))")
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 2)
                 Text(String(format: "%.1fCU·%d%%", windowForecast.remainingCU, win.remainingPercentInt))
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(barColor)
+                    .lineLimit(1)
             }
 
             GeometryReader { geo in
@@ -264,76 +287,56 @@ private struct QuotaWindowGaugeView: View {
     }
 }
 
-private struct MonthlyCycleBarView: View {
-    let monthly: MonthlySupplySummary
-    let regime: SupplyDemandRegime
+private struct MonthlySubscriptionBarView: View {
+    let agent: AgentKind
+    let progress: MonthlySubscriptionProgress
+    let unitName: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2.5) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
-                Text("月账期 \(monthly.billingCycle.periodLabel())")
-                    .font(.system(size: 9.5, design: .monospaced))
+                Text("月订 \(progress.billingCycle.periodLabel()) · 时间\(progress.calendarElapsedPercentInt)%(工时\(progress.workHourElapsedPercentInt)%)")
+                    .font(.system(size: 9.2, design: .monospaced))
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
 
-                Text("· 剩\(ForecastEngine.formatEffHours(monthly.remainingWorkHoursInCycle))工时")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.tertiary)
-
-                Spacer()
-
-                if monthly.consumedPercentInt > 0 {
-                    Text("已用\(monthly.consumedPercentInt)% ·")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
+                Spacer(minLength: 4)
 
                 Text(String(
-                    format: "月余 %.1f/%.1fCU (%d%%)",
-                    monthly.monthlyDeliverableCU,
-                    monthly.monthlyTotalCU,
-                    monthly.deliverablePercentInt
+                    format: "%@已耗 %@ · %.1f%@",
+                    agent.localLedgerTag,
+                    TokenBucket.formatCompact(progress.consumedTokens.totalTokens),
+                    progress.consumedCU,
+                    unitName
                 ))
-                .font(.system(size: 9.8, weight: .semibold, design: .monospaced))
-                .foregroundStyle(supplyColor)
+                .font(.system(size: 9.4, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
 
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                let delivW = width * CGFloat(monthly.deliverableRemainingFraction)
-                let consW = width * CGFloat(monthly.consumedFraction)
-                let expectedX = min(max(width * CGFloat(monthly.expectedRemainingWorkFraction), 1), width - 1)
+                let timeW = width * CGFloat(progress.calendarElapsedFraction)
+                let workX = min(max(width * CGFloat(progress.workHourElapsedFraction), 1), width - 1)
 
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Color.primary.opacity(0.07))
-                        .frame(height: 4)
+                        .frame(height: 3.5)
 
-                    HStack(spacing: 0) {
-                        Rectangle()
-                            .fill(supplyColor.opacity(0.85))
-                            .frame(width: max(delivW, monthly.deliverableRemainingFraction > 0.005 ? 2 : 0), height: 4)
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.18))
-                            .frame(width: max(0, min(consW, width - delivW)), height: 4)
-                    }
-                    .clipShape(Capsule())
+                    Capsule()
+                        .fill(AgentPalette.color(for: agent).opacity(0.45))
+                        .frame(width: max(timeW, progress.calendarElapsedFraction > 0.005 ? 2 : 0), height: 3.5)
 
                     Rectangle()
                         .fill(Color.primary.opacity(0.42))
-                        .frame(width: 1.5, height: 6)
-                        .offset(x: expectedX - 0.75)
+                        .frame(width: 1.5, height: 5.5)
+                        .offset(x: workX - 0.75)
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5.5)
         }
         .padding(.top, 1)
-    }
-
-    private var supplyColor: Color {
-        if monthly.deliverableRemainingFraction <= 0.05 { return .red }
-        if regime == .deficit { return .orange }
-        if regime == .perishableSurplus { return .teal }
-        return .blue
     }
 }
 
@@ -435,7 +438,7 @@ private struct InstantBurstAllocationBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(String(format: "即刻并发 %.1f%@", totalBurstCU, unitName))
+            Text(String(format: "5h并发 %.1f%@", totalBurstCU, unitName))
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(width: 96, alignment: .leading)
@@ -655,14 +658,15 @@ private struct InteractivePlanningReadoutStrip: View {
         case .burstAgent(let agent):
             if let item = plan.burstShares.first(where: { $0.agent == agent }) {
                 let pct = Int((item.shareOfInstantBurst * 100).rounded())
+                let valveNote = item.hasHardBurstValve ? "" : "，无5h硬阀"
                 let p = String(
-                    format: "%@ 即刻并发 %.2f %@（占当前总并发 %d%%）· 月剩余可兑现 %.1f %@",
+                    format: "%@ 5h可调 %.2f %@（占当前总并发 %d%%%@）· %@",
                     agent.displayName,
                     item.instantBurstCU,
                     u,
                     pct,
-                    item.monthlyDeliverableCU,
-                    u
+                    valveNote,
+                    item.reservoirDetailText
                 )
                 let s = "当前状态：\(item.regime.badgeText) · \(item.bottleneckLabel)"
                 return ("gauge.with.dots.needle.67percent", AgentPalette.color(for: agent), p, s)
@@ -712,6 +716,16 @@ private struct InteractivePlanningReadoutStrip: View {
         let subLine: String = {
             if let firstAlert = plan.insights.first?.text {
                 return firstAlert
+            }
+            if let emp = plan.empiricalWorkdayDemandCU {
+                return String(
+                    format: "近14d实测需求 %.1f%@/工日 vs 7d可持续供给 %.1f%@/工日 · %@",
+                    emp,
+                    u,
+                    plan.sustainableDailySupplyCU,
+                    u,
+                    nextEvent ?? plan.workSlotText
+                )
             }
             if let nextEvent {
                 return "下一回血/续期节点：\(nextEvent) · \(plan.workSlotText)"
@@ -1062,11 +1076,25 @@ private struct TokenUsageSectionView: View {
 }
 
 /// Reference-type holder for AppKit scroll-wheel event monitor so attaching/detaching on hover triggers zero SwiftUI @State re-renders.
+/// Strictly scoped to borderless `NSPopover` windows and auto-deactivates on `NSPopover.willCloseNotification` so standalone Preferences `ScrollView`s are never intercepted.
 @MainActor
 private final class ChartWheelMonitorController: ObservableObject {
     private var monitor: Any?
+    private var closeObserver: NSObjectProtocol?
     var isActive = false
     var onDeltaDays: ((Double) -> Void)?
+
+    init() {
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSPopover.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.setActive(false)
+            }
+        }
+    }
 
     func setActive(_ active: Bool) {
         isActive = active
@@ -1074,6 +1102,10 @@ private final class ChartWheelMonitorController: ObservableObject {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, self.isActive else { return event }
+                // Never intercept scroll wheel events belonging to titled windows (such as PreferencesWindow)
+                guard let win = event.window, !win.styleMask.contains(.titled) else {
+                    return event
+                }
                 let primaryDelta = abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY)
                     ? event.scrollingDeltaX
                     : event.scrollingDeltaY
@@ -1619,6 +1651,10 @@ private struct FooterBarView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
                     .disabled(model.isRefreshing)
+
+                Button("设置") { model.onOpenSettings?() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
 
                 Button("Trace") { model.onOpenTrace?() }
                     .buttonStyle(.plain)

@@ -2,63 +2,78 @@
   "schemaVersion": 1,
   "unitName": "CU",
   "unitDefinition": "1 CU = 10M Weighted Tokens (1.0*uncached_input + 0.1*cache_read + 4.0*output)",
-  "calibratedAt": "2026-12-25T00:00:00Z",
+  "calibratedAt": "2026-12-28T07:30:41Z",
   "agents": {
     "kimi": {
-      "tier": "Kimi Code",
-      "burst5hCU": 0.7,
-      "weeklyPoolCU": 2.2,
-      "monthlyCapCU": 8.5,
-      "basis": "offline weighted-token regression against Kimi Code subscription windows",
-      "confidence": "calibrated"
+      "tier": "Moderato",
+      "burst5hCU": 0.5,
+      "weeklyPoolCU": null,
+      "monthlyCapCU": 6.0,
+      "basis": "offline empirical Moderato 5h burst (~0.5 CU) + shared monthly pool (~6.0 CU) calibration",
+      "confidence": "empirical_medium"
     },
     "chatgpt": {
       "tier": "Pro Lite",
       "burst5hCU": null,
-      "weeklyPoolCU": 4.1,
+      "weeklyPoolCU": 29.2,
       "monthlyCapCU": null,
-      "basis": "offline per-turn delta regression against Codex weekly rate-limit cycles",
-      "confidence": "calibrated"
+      "basis": "offline deduplicated per-turn delta regression against unrotated Codex rate-limit cycles",
+      "confidence": "empirical_high"
     },
     "gemini": {
       "tier": "Ultra 5x",
-      "burst5hCU": 1.5,
-      "weeklyPoolCU": 6.7,
+      "burst5hCU": 2.0,
+      "weeklyPoolCU": 11.1,
       "monthlyCapCU": null,
-      "basis": "offline weighted-token regression against Antigravity quota cycles",
-      "confidence": "calibrated"
+      "basis": "offline weighted-token regression against Antigravity active-tier 5h + weekly quota cycles",
+      "confidence": "empirical_high"
     }
   },
   "tierFallbacks": {
     "chatgpt:plus": {
-      "burst5hCU": 1.2,
-      "weeklyPoolCU": 1.6,
+      "burst5hCU": 1.5,
+      "weeklyPoolCU": 5.5,
       "monthlyCapCU": null
     },
     "chatgpt:pro lite": {
       "burst5hCU": null,
-      "weeklyPoolCU": 4.1,
+      "weeklyPoolCU": 29.2,
       "monthlyCapCU": null
     },
     "chatgpt:pro": {
       "burst5hCU": 6.0,
-      "weeklyPoolCU": 9.0,
+      "weeklyPoolCU": 59.9,
       "monthlyCapCU": null
     },
     "gemini:ai pro": {
       "burst5hCU": 0.8,
-      "weeklyPoolCU": 2.0,
+      "weeklyPoolCU": 3.7,
       "monthlyCapCU": null
     },
     "gemini:ultra 5x": {
-      "burst5hCU": 1.5,
-      "weeklyPoolCU": 6.7,
+      "burst5hCU": 2.0,
+      "weeklyPoolCU": 11.1,
       "monthlyCapCU": null
     },
     "kimi:kimi code": {
-      "burst5hCU": 0.7,
-      "weeklyPoolCU": 2.2,
-      "monthlyCapCU": 8.5
+      "burst5hCU": 0.5,
+      "weeklyPoolCU": null,
+      "monthlyCapCU": 6.0
+    },
+    "kimi:moderato": {
+      "burst5hCU": 0.5,
+      "weeklyPoolCU": null,
+      "monthlyCapCU": 6.0
+    },
+    "kimi:allegretto": {
+      "burst5hCU": 1.5,
+      "weeklyPoolCU": null,
+      "monthlyCapCU": 18.0
+    },
+    "kimi:vivace": {
+      "burst5hCU": 4.5,
+      "weeklyPoolCU": null,
+      "monthlyCapCU": 60.0
     }
   }
 }
